@@ -25,6 +25,14 @@ In Reading view, click the kind chip, or run **Open scoped capture view** in any
 
 Disable the plugin to remove its UI. The Markdown remains. This is an early release; tested in desktop Obsidian with a disposable vault. An iPhone Duo hardware test and sync conflict test have not been run. Reading-view tag buttons do not replace Obsidian's Live Preview tag behavior.
 
+## Journal and context
+
+- Run **Capture current bullet as journal** in any scoped note, including a Daily Note. Alternatively, type `#kind/journal` on a bullet yourself. The **Journal** tab shows those bullets without moving or copying them. Dates come from `[date:: YYYY-MM-DD]`, ISO-dated note names, or FJG's existing `Calendar/MM-DD-YY.md` convention. Other entries show as undated.
+- Journal entries made with the capture command have a native `[pinned:: true/false]` field. **Pin** and **Unpin** change that value on the original anchored bullet; no background edits. For an existing manually tagged entry, run the journal capture command on its bullet to add the pin field and a block ID.
+- **Context** shows links from the selected capture, exact incoming mentions for an anchored bullet, and older Journal entries from the same calendar day when a date is known. The **Connections** tab ranks notes by the number of scoped captures linking to them. This is a compact list, not a vault-wide graph or CRM. Link resolution uses Obsidian metadata and does not read linked notes outside your scope.
+- **Create linked note** makes one explicitly named Markdown note beside the source, with its capture kinds and an exact source backlink. It does not copy prose, edit the source, create a task, overwrite an existing note, or expand the index. If you prefer an existing note, add its native link to the original bullet.
+- Use Obsidian's native Daily Notes and FJG Objective Manager for dates, task scheduling, and completion. This plugin does not create or update tasks, duplicate notes as records, ingest handwriting, or run agents.
+
 ## Build and test
 
 ```sh

@@ -110,3 +110,31 @@ test('capture rejects a field value that would hide its anchor or create Markdow
   assert.throws(()=>c.captureEdit({text:'- Example',line:0,tag:'idea',newId:'a',fields:{status}}),/plain-text/);
  }
 });
+
+test('journal sorts pinned then dated rows and uses explicit valid dates before file names', () => {
+  const c = require('../core.cjs');
+  const j = (path, fields={}, tags=['journal'])=>({path,fields,tags,line:0});
+  const pin=j('Other/Pin.md',{pinned:'true'}), explicit=j('Any/2026-05-10.md',{date:'2026-05-12'});
+  const daily=j('Calendar/05-11-26.md'), ordinary=j('Other/05-11-26.md');
+  assert.deepEqual(c.journalRows([ordinary,j('Other/Note.md',{},['idea']),daily,pin,explicit]),[pin,explicit,daily,ordinary]);
+  assert.equal(c.journalDate(j('Calendar/02-29-25.md')),'');
+  assert.equal(c.journalDate(j('Other/2026-05-10.md',{date:'2026-02-29'})),'');
+  assert.equal(c.journalDate(j('Calendar/02-29-24.md',{},['Journal'])),'2024-02-29');
+  assert.deepEqual(c.journalHistory([j('2024-05-11.md'),j('2021-05-11.md',{},['idea']),daily,j('2027-05-11.md'),j('2024-06-11.md')],'2026-05-11').map(x=>x.path),['2024-05-11.md']);
+});
+test('connections count one source bullet per note and distinguish exact anchor mentions', () => {
+  const c = require('../core.cjs');
+  const link=(resolved,anchor='')=>({resolved,anchor});
+  const exact={path:'Daily.md',relations:[link('Topic.md','^x'),link('Topic.md')]};
+  const other={path:'Other.md',relations:[link('Topic.md','^y'),link('')]};
+  const source={path:'Topic.md',id:'x',uniqueId:true,relations:[link('Source.md')]};
+  assert.deepEqual(c.connectionTargets([other,exact,source]),[{path:'Topic.md',mentions:2},{path:'Source.md',mentions:1}]);
+  assert.deepEqual(c.contextRows([other,exact,source],{path:'Topic.md',id:'x'}),{outgoing:[{row:source,rel:source.relations[0]}],incoming:[exact]});
+  assert.deepEqual(c.contextRows([other,exact],{path:'Topic.md'}).incoming,[other,exact]);
+});
+test('date and pin writeback only accept values understood by the Journal', () => {
+  const c = require('../core.cjs'), s='- Entry #kind/journal [date:: 2026-12-11] [pinned:: false] ^a';
+  assert.throws(()=>c.fieldPatch(s,'a','pinned','false','some'),/true or false/);
+  assert.throws(()=>c.fieldPatch(s,'a','date','2026-12-11','2026-02-29'),/valid entry date/);
+  assert.equal(c.fieldPatch(s,'a','pinned','false','true').text,s.replace('false','true'));
+});

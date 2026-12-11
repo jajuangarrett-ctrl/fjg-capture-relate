@@ -109,6 +109,55 @@ function filterRows(rows, {tag = '', text = '', folder = '', relation = '', fiel
     (!field || (!!r.fields?.[field] && (!fieldValue || r.fields[field].toLowerCase().includes(fieldValue.trim().toLowerCase())))) &&
     (!folder || (r.path.includes('/') ? r.path.slice(0, r.path.lastIndexOf('/')) : '') === folder) && (!relation || r.relations.some(x => x.resolved && (x.resolved === relation || `${x.resolved}#${x.anchor}` === relation))));
 }
+
+function validDate(value) {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+    Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
+}
+function journalDate(row) {
+  if (Object.prototype.hasOwnProperty.call(row.fields || {}, 'date')) {
+    return validDate(row.fields.date) ? row.fields.date : '';
+  }
+  const name = row.path.split('/').pop().replace(/\.md$/, '');
+  if (validDate(name)) return name;
+  // Franklin's existing native Daily Notes naming. Do not infer dates for arbitrary numbered notes.
+  const short = row.path.startsWith('Calendar/') && name.match(/^(\d{2})-(\d{2})-(\d{2})$/);
+  if (short) {
+    const iso = `20${short[3]}-${short[1]}-${short[2]}`;
+    if (validDate(iso)) return iso;
+  }
+  return '';
+}
+function isJournal(row) { return row.tags.some(t => t.toLowerCase() === 'journal'); }
+function isPinned(row) { return /^true$/i.test(row.fields?.pinned || ''); }
+function journalRows(rows) {
+  return rows.filter(isJournal).sort((a,b) =>
+    Number(isPinned(b))-Number(isPinned(a)) || journalDate(b).localeCompare(journalDate(a)) ||
+    a.path.localeCompare(b.path) || a.line-b.line);
+}
+function journalHistory(rows, day) {
+  return validDate(day) ? journalRows(rows.filter(row => {
+    const other = journalDate(row);
+    return other && other < day && other.slice(5) === day.slice(5);
+  })) : [];
+}
+function connectionTargets(rows) {
+  const targets = new Map();
+  for(const row of rows) {
+    const unique = new Set(row.relations.map(x => x.resolved).filter(Boolean));
+    for(const path of unique) targets.set(path, (targets.get(path) || 0) + 1);
+  }
+  return [...targets].map(([path, mentions]) => ({path, mentions})).sort((a,b)=>b.mentions-a.mentions || a.path.localeCompare(b.path));
+}
+function contextRows(rows, target) {
+  if (!target?.path) return {outgoing:[], incoming:[]};
+  const source = rows.filter(row => row.path === target.path && (!target.id || row.uniqueId && row.id === target.id));
+  const incoming = rows.filter(row => row.relations.some(rel =>
+    rel.resolved === target.path && (!target.id || rel.anchor === '^' + target.id)
+  ));
+  return {outgoing: source.flatMap(row => row.relations.filter(rel => rel.resolved).map(rel=>({row,rel}))), incoming};
+}
+
 function captureEdit({text, line, mode = 'current', content = '', tag, relation = '', fields = {}, newId, allowedLines = null}) {
   if (!/^[A-Za-z0-9_-]+$/.test(tag)) throw new Error('Use a kind containing letters, numbers, underscores or hyphens.');
   if (!Number.isInteger(line) || line < 0 || line >= text.split('\n').length) throw new Error('Invalid capture position.');
@@ -159,7 +208,8 @@ function fieldPatch(text, anchor, field, expected, next) {
   if(!/^[a-z][a-z0-9 _-]{0,29}$/.test(field||'')) throw Error('Choose an existing field.');
   next=String(next??'').trim();
   if(!safeFieldValue(next)) throw Error('Enter a short plain-text value. To remove a field, edit the original.');
-  if(field==='review' && (!/^\d{4}-\d{2}-\d{2}$/.test(next) || !Number.isFinite(Date.parse(next)) || new Date(next).toISOString().slice(0,10)!==next)) throw Error('Enter a valid review date in YYYY-MM-DD format.');
+  if((field==='review' || field==='date') && !validDate(next)) throw Error(field==='review'?'Enter a valid review date in YYYY-MM-DD format.':'Enter a valid entry date in YYYY-MM-DD format.');
+  if(field==='pinned' && !/^(true|false)$/i.test(next)) throw Error('Enter true or false for pinned.');
   const visible=visibleLines(text);
   const occurrences=visible.flatMap((line,index)=>line.match(/(?:^|\s)\^([A-Za-z0-9-]+)\s*$/)?.[1]===anchor ? [index]:[]);
   if (occurrences.length!==1) throw Error('The original block is missing or has a duplicate ID. Refresh before editing.');
@@ -177,4 +227,4 @@ function fieldPatch(text, anchor, field, expected, next) {
   return {changed:true,line,from,to,value:next,text:text.slice(0,start+from)+next+text.slice(start+to)};
 }
 
-module.exports = {fieldPatch, findOriginal, DEFAULT_FOLDER, normalizePath, inScope, visibleLines, tagsFrom, relationsFrom, fieldsFrom, parseNote, filterRows, captureEdit};
+module.exports = {validDate, journalDate, journalRows, journalHistory, isJournal, isPinned, connectionTargets, contextRows, fieldPatch, findOriginal, DEFAULT_FOLDER, normalizePath, inScope, visibleLines, tagsFrom, relationsFrom, fieldsFrom, parseNote, filterRows, captureEdit};

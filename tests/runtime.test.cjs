@@ -22,13 +22,13 @@ function harness(saved) {
   vm.runInNewContext(fs.readFileSync('main.js', 'utf8'), context);
   const plugin = new context.module.exports(); plugin.app = app;
   const start = async () => {await plugin.onload(); clearTimeout(plugin.timer); await plugin.refresh();};
-  const capture = () => {let text = '- Fictional plan', cursor = {line: 0, ch: 3}; const editor = {getValue: () => text, getCursor: () => cursor, lastLine: () => text.split('\n').length - 1, getLine: n => text.split('\n')[n], replaceRange: v => text = v}; const view = {file: files[0], editor}; app.active = view; plugin.commands.find(c => c.id === 'capture-bullet').editorCallback(editor, view); const modal = modals.at(-1); return {modal, submit: () => modal.contentEl.children.find(e => e.textContent === 'Save capture').listeners.click(), text: () => text, move: () => cursor = {line: 0, ch: 5}, edit: () => text += ' changed', view};};
-  return {plugin, app, start, reads, files, data, callbacks, notices, opened, capture, settings, dom, leaves};
+  const capture = (initial='- Fictional plan') => {let text = initial, cursor = {line: 0, ch: 3}; const editor = {getValue: () => text, getCursor: () => cursor, lastLine: () => text.split('\n').length - 1, getLine: n => text.split('\n')[n], replaceRange: v => text = v}; const view = {file: files[0], editor}; app.active = view; plugin.commands.find(c => c.id === 'capture-bullet').editorCallback(editor, view); const modal = modals.at(-1); return {modal, submit: () => modal.contentEl.children.find(e => e.textContent === 'Save capture').listeners.click(), text: () => text, move: () => cursor = {line: 0, ch: 5}, edit: () => text += ' changed', view};};
+  return {plugin, app, start, reads, files, data, callbacks, notices, opened, capture, settings, dom, leaves, modals};
 }
 test('bundle loads offline, registers commands/events, reads exact scope and resolves relations', async () => {
   const h = harness(); await h.start();
   assert.deepEqual(h.reads, [PATH]); assert.equal(h.plugin.rows.length, 1); assert.equal(h.plugin.rows[0].relations[0].resolved, 'Garden.md');
-  assert.equal(h.plugin.commands.length, 3); assert.deepEqual(Object.keys(h.callbacks).sort(), ['create','delete','modify','rename','resolved']);
+  assert.equal(h.plugin.commands.length, 7); assert.deepEqual(Object.keys(h.callbacks).sort(), ['create','delete','modify','rename','resolved']);
   h.plugin.onunload(); assert.equal(h.plugin.rows.length, 0);
 });
 test('stale asynchronous refresh cannot replace newer results or publish after unload', async () => {
@@ -109,4 +109,74 @@ test('an open note changes only its current editor range; conflicting open panes
  h.leaves.push({view:{file,editor:{},getMode:()=> 'source'}});
  await assert.rejects(h.plugin.updateField(row,'status','old','new'),/more than one pane/);
  h.plugin.onunload();
+});
+
+test('journal command adds the native kind and pin field without duplicating the bullet', async ()=>{
+  const h=harness();await h.start();
+  const c=h.capture();
+  const command=h.plugin.commands.find(x=>x.id==='capture-journal');
+  command.editorCallback(c.view.editor,c.view);
+  h.modals.at(-1).contentEl.children.find(e=>e.textContent==='Save capture').listeners.click();
+  assert.equal(c.text(),'- Fictional plan #kind/journal [pinned:: false] ^fjg-mock-id');
+  const view=h.plugin.factory({});
+  h.data.set(PATH,'- Field journal #kind/journal [date:: 2026-12-11] [pinned:: true] ^today\n- Historical journal #kind/journal [date:: 2025-12-11] ^earlier\n- Unrelated idea #kind/idea ^idea');
+  await h.plugin.refresh(); await view.onOpen();
+  const walk=e=>[e,...e.children.flatMap(walk)];
+  walk(view.contentEl).find(e=>e.textContent==='Journal').listeners.click();
+  let nodes=walk(view.contentEl);
+  assert(nodes.some(e=>e.textContent==='Field journal')); assert(!nodes.some(e=>e.textContent==='Unrelated idea'));
+  assert(nodes.some(e=>e.textContent==='Unpin'));
+  nodes.find(e=>e.textContent==='Context'&&e.tag==='button').listeners.click();
+  nodes=walk(view.contentEl);
+  assert(nodes.some(e=>e.textContent==='On this day in earlier years'));
+  assert(nodes.some(e=>e.textContent==='Historical journal' && e.tag==='span'));
+  await nodes.find(e=>e.textContent==='Open original').listeners.click();
+  assert.equal(h.opened.at(-1),PATH+'#^today');
+  h.plugin.onunload();
+});
+
+test('linked note is explicit, non-overwriting, typed, and never writes the original', async ()=>{
+  const h=harness();await h.start();
+  const source=h.files[0],before=h.data.get(PATH),row=h.plugin.rows[0],writes=[];
+  h.app.fileManager={generateMarkdownLink:(f,d,sub,alias)=>{assert.equal(f,source);return `[[${f.path}${sub}|${alias}]]`;}};
+  h.app.vault.create=async(path,body)=>{writes.push({path,body});const file={path};h.files.push(file);return file;};
+  await assert.rejects(h.plugin.createLinkedNote(row,'../outside'),/short note title/);
+  await assert.rejects(h.plugin.createLinkedNote(row,'Fictional'),/already exists/);
+  const file=await h.plugin.createLinkedNote(row,'Related notebook');
+  assert.equal(file.path,`${DEFAULT_FOLDER}/Related notebook.md`);
+  assert.match(writes[0].body,/capture_kinds: \["event"\]/);
+  assert(writes[0].body.includes(PATH+'#^unique'));
+  assert(!writes[0].body.includes('Fictional fair'));
+  assert.equal(h.data.get(PATH),before);
+  h.data.set(PATH,before.replace('Fictional fair','Changed bullet'));
+  await assert.rejects(h.plugin.createLinkedNote(row,'Outdated result'),/changed/);
+  assert.equal(writes.length,1);
+  h.plugin.onunload();
+});
+
+test('recapture rejects explicitly requested changes to an existing date or pin', async ()=>{
+  const h=harness();await h.start();
+  const original='- Entry #kind/journal [date:: 2026-12-10] [pinned:: false] ^entry';
+  const c=h.capture(original);
+  h.settings.findLast(s=>s.name==='Kind').change('journal');
+  h.settings.findLast(s=>s.name==='Entry date (optional)').change('2026-12-11');
+  c.submit();
+  assert.match(h.notices.at(-1),/Change it with Edit field/);
+  assert.equal(c.text(),original);
+  h.settings.findLast(s=>s.name==='Entry date (optional)').change('');
+  h.settings.findLast(s=>s.name==='Pin in Journal').change(true);
+  c.submit();
+  assert.match(h.notices.at(-1),/Pin or Unpin/);
+  assert.equal(c.text(),original);
+  h.plugin.onunload();
+});
+test('unanchored context is visibly labeled as whole-note context', async ()=>{
+  const h=harness();await h.start();
+  h.data.set(PATH,'- Manual entry #kind/journal [[Garden]]');
+  await h.plugin.refresh();
+  const view=h.plugin.factory({});await view.onOpen();
+  const walk=e=>[e,...e.children.flatMap(walk)];
+  walk(view.contentEl).find(e=>e.textContent==='Note context').listeners.click();
+  assert(walk(view.contentEl).some(e=>e.textContent===PATH+' · whole note'));
+  h.plugin.onunload();
 });

@@ -112,6 +112,55 @@ function filterRows(rows, {tag = '', text = '', folder = '', relation = '', fiel
     (!field || (!!r.fields?.[field] && (!fieldValue || r.fields[field].toLowerCase().includes(fieldValue.trim().toLowerCase())))) &&
     (!folder || (r.path.includes('/') ? r.path.slice(0, r.path.lastIndexOf('/')) : '') === folder) && (!relation || r.relations.some(x => x.resolved && (x.resolved === relation || `${x.resolved}#${x.anchor}` === relation))));
 }
+
+function validDate(value) {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+    Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
+}
+function journalDate(row) {
+  if (Object.prototype.hasOwnProperty.call(row.fields || {}, 'date')) {
+    return validDate(row.fields.date) ? row.fields.date : '';
+  }
+  const name = row.path.split('/').pop().replace(/\.md$/, '');
+  if (validDate(name)) return name;
+  // Franklin's existing native Daily Notes naming. Do not infer dates for arbitrary numbered notes.
+  const short = row.path.startsWith('Calendar/') && name.match(/^(\d{2})-(\d{2})-(\d{2})$/);
+  if (short) {
+    const iso = `20${short[3]}-${short[1]}-${short[2]}`;
+    if (validDate(iso)) return iso;
+  }
+  return '';
+}
+function isJournal(row) { return row.tags.some(t => t.toLowerCase() === 'journal'); }
+function isPinned(row) { return /^true$/i.test(row.fields?.pinned || ''); }
+function journalRows(rows) {
+  return rows.filter(isJournal).sort((a,b) =>
+    Number(isPinned(b))-Number(isPinned(a)) || journalDate(b).localeCompare(journalDate(a)) ||
+    a.path.localeCompare(b.path) || a.line-b.line);
+}
+function journalHistory(rows, day) {
+  return validDate(day) ? journalRows(rows.filter(row => {
+    const other = journalDate(row);
+    return other && other < day && other.slice(5) === day.slice(5);
+  })) : [];
+}
+function connectionTargets(rows) {
+  const targets = new Map();
+  for(const row of rows) {
+    const unique = new Set(row.relations.map(x => x.resolved).filter(Boolean));
+    for(const path of unique) targets.set(path, (targets.get(path) || 0) + 1);
+  }
+  return [...targets].map(([path, mentions]) => ({path, mentions})).sort((a,b)=>b.mentions-a.mentions || a.path.localeCompare(b.path));
+}
+function contextRows(rows, target) {
+  if (!target?.path) return {outgoing:[], incoming:[]};
+  const source = rows.filter(row => row.path === target.path && (!target.id || row.uniqueId && row.id === target.id));
+  const incoming = rows.filter(row => row.relations.some(rel =>
+    rel.resolved === target.path && (!target.id || rel.anchor === '^' + target.id)
+  ));
+  return {outgoing: source.flatMap(row => row.relations.filter(rel => rel.resolved).map(rel=>({row,rel}))), incoming};
+}
+
 function captureEdit({text, line, mode = 'current', content = '', tag, relation = '', fields = {}, newId, allowedLines = null}) {
   if (!/^[A-Za-z0-9_-]+$/.test(tag)) throw new Error('Use a kind containing letters, numbers, underscores or hyphens.');
   if (!Number.isInteger(line) || line < 0 || line >= text.split('\n').length) throw new Error('Invalid capture position.');
@@ -162,7 +211,8 @@ function fieldPatch(text, anchor, field, expected, next) {
   if(!/^[a-z][a-z0-9 _-]{0,29}$/.test(field||'')) throw Error('Choose an existing field.');
   next=String(next??'').trim();
   if(!safeFieldValue(next)) throw Error('Enter a short plain-text value. To remove a field, edit the original.');
-  if(field==='review' && (!/^\d{4}-\d{2}-\d{2}$/.test(next) || !Number.isFinite(Date.parse(next)) || new Date(next).toISOString().slice(0,10)!==next)) throw Error('Enter a valid review date in YYYY-MM-DD format.');
+  if((field==='review' || field==='date') && !validDate(next)) throw Error(field==='review'?'Enter a valid review date in YYYY-MM-DD format.':'Enter a valid entry date in YYYY-MM-DD format.');
+  if(field==='pinned' && !/^(true|false)$/i.test(next)) throw Error('Enter true or false for pinned.');
   const visible=visibleLines(text);
   const occurrences=visible.flatMap((line,index)=>line.match(/(?:^|\s)\^([A-Za-z0-9-]+)\s*$/)?.[1]===anchor ? [index]:[]);
   if (occurrences.length!==1) throw Error('The original block is missing or has a duplicate ID. Refresh before editing.');
@@ -180,7 +230,7 @@ function fieldPatch(text, anchor, field, expected, next) {
   return {changed:true,line,from,to,value:next,text:text.slice(0,start+from)+next+text.slice(start+to)};
 }
 
-module.exports = {fieldPatch, findOriginal, DEFAULT_FOLDER, normalizePath, inScope, visibleLines, tagsFrom, relationsFrom, fieldsFrom, parseNote, filterRows, captureEdit};
+module.exports = {validDate, journalDate, journalRows, journalHistory, isJournal, isPinned, connectionTargets, contextRows, fieldPatch, findOriginal, DEFAULT_FOLDER, normalizePath, inScope, visibleLines, tagsFrom, relationsFrom, fieldsFrom, parseNote, filterRows, captureEdit};
 
 return module.exports; })();
 const {Plugin, ItemView, Modal, Setting, PluginSettingTab, MarkdownView, Notice} = require('obsidian');
@@ -194,9 +244,9 @@ const freshFilters = () => ({tag: '', text: '', folder: '', relation: '', field:
 function element(parent, tag, text, cls) { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; parent.appendChild(e); return e; }
 function button(parent, text, action) { const b = element(parent, 'button', text); b.type = 'button'; b.addEventListener('click', action); return b; }
 class CaptureModal extends Modal {
-  constructor(plugin, view, editor = view.editor) {
+  constructor(plugin, view, editor = view.editor, preset = '') {
     super(plugin.app); this.plugin = plugin; this.view = view; this.editor = editor; this.file = view.file;
-    this.path = view.file.path; this.snapshot = this.editor.getValue(); this.cursor = this.editor.getCursor(); this.done = false;
+    this.preset = preset; this.path = view.file.path; this.snapshot = this.editor.getValue(); this.cursor = this.editor.getCursor(); this.done = false;
   }
   stable() { const v = this.app.workspace.getActiveViewOfType(MarkdownView); const c = this.editor.getCursor(); return v === this.view && v.file === this.file && v.file.path === this.path && v.editor === this.editor && this.editor.getValue() === this.snapshot && c.line === this.cursor.line && c.ch === this.cursor.ch; }
   onOpen() {
@@ -204,13 +254,15 @@ class CaptureModal extends Modal {
     element(this.contentEl, 'p', `Source: ${this.path}, line ${this.cursor.line + 1}. Submit explicitly; source edits or cursor changes cancel capture.`);
     const allowedLines = listLines(this.app.metadataCache, this.file);
     let mode = (allowedLines ? allowedLines.has(this.cursor.line) : /^ {0,3}[-+*]\s+/.test(this.snapshot.split('\n')[this.cursor.line])) ? 'current' : 'new';
-    let content = '', tag = '', relation = '', status = '', review = '', optIn = false;
+    let content = '', tag = this.preset, relation = '', status = '', review = '', date = '', pinned = false, pinEdited = false, optIn = false;
     new Setting(this.contentEl).setName('Capture').addDropdown(d => d.addOption('current', 'Classify current bullet').addOption('new', 'New bullet below cursor').setValue(mode).onChange(v => mode = v));
     new Setting(this.contentEl).setName('New bullet text').addText(t => t.onChange(v => content = v));
-    new Setting(this.contentEl).setName('Kind').setDesc('For example: event or idea').addText(t => t.onChange(v => tag = v));
+    new Setting(this.contentEl).setName('Kind').setDesc('For example: journal, event, or idea').addText(t => t.setValue(tag).onChange(v => tag = v));
     new Setting(this.contentEl).setName('Related note or anchor').setDesc('Optional: Example note#^block-id. Stored as a native wikilink.').addText(t => t.onChange(v => relation = v));
     new Setting(this.contentEl).setName('Status (optional)').setDesc('A note field only, not an Objective Manager status.').addText(t => t.onChange(v => status = v));
     new Setting(this.contentEl).setName('Review date (optional)').setDesc('YYYY-MM-DD; tracked here as note context, not a deadline.').addText(t => t.onChange(v => review = v));
+    new Setting(this.contentEl).setName('Entry date (optional)').setDesc('Add YYYY-MM-DD or leave blank for dated daily notes. Change an existing date with Edit field.').addText(t => t.onChange(v => date = v));
+    new Setting(this.contentEl).setName('Pin in Journal').setDesc('For new journal entries. Existing pin values can be changed from the feed.').addToggle(t => t.setValue(false).onChange(v => {pinned = v;pinEdited=true;}));
     if (!core.inScope(this.path, this.plugin.settings)) new Setting(this.contentEl).setName('Include this exact note in the index').setDesc('Explicit consent is required to capture outside the current scope.').addToggle(t => t.setValue(false).onChange(v => optIn = v));
     button(this.contentEl, 'Save capture', () => {
       if (this.done) return;
@@ -219,8 +271,15 @@ class CaptureModal extends Modal {
         const outside = !core.inScope(this.path, this.plugin.settings);
         if (outside && !optIn) throw new Error('Choose to include this exact note before saving.');
         review = review.trim();
-        if (review && (!/^\d{4}-\d{2}-\d{2}$/.test(review) || !Number.isFinite(Date.parse(review)) || new Date(review).toISOString().slice(0,10) !== review)) throw new Error('Enter a valid review date, YYYY-MM-DD.');
-        const edit = core.captureEdit({text: this.snapshot, line: this.cursor.line, mode, content, tag: tag.trim(), relation, fields: {status, review}, allowedLines, newId: `fjg-${globalThis.crypto.randomUUID()}`});
+        date = date.trim();
+        if (review && !core.validDate(review)) throw new Error('Enter a valid review date, YYYY-MM-DD.');
+        if (date && !core.validDate(date)) throw new Error('Enter a valid entry date, YYYY-MM-DD.');
+        if (mode==='current') {
+          const fields=core.fieldsFrom(core.visibleLines(this.snapshot)[this.cursor.line]||'');
+          if(date && fields.date && fields.date!==date)throw new Error('The bullet already has an entry date. Change it with Edit field.');
+          if(pinEdited && fields.pinned && fields.pinned.toLowerCase()!==String(pinned))throw new Error('The bullet already has a pin value. Use Pin or Unpin in the Journal feed.');
+        }
+        const edit = core.captureEdit({text: this.snapshot, line: this.cursor.line, mode, content, tag: tag.trim(), relation, fields: {status, review, date, pinned: tag.trim().toLowerCase()==='journal' ? String(pinned) : ''}, allowedLines, newId: `fjg-${globalThis.crypto.randomUUID()}`});
         // No asynchronous gap between the source check and the editor transaction.
         if (edit.changed) {
           const end = {line: this.cursor.line, ch: this.editor.getLine(this.cursor.line).length};
@@ -257,15 +316,46 @@ class FieldEditModal extends Modal {
   }
   onClose(){this.contentEl.replaceChildren();}
 }
+class LinkedNoteModal extends Modal {
+  constructor(plugin,row){super(plugin.app);this.plugin=plugin;this.row=row;}
+  onOpen(){
+    const source=this.row, folder=source.path.includes('/')?source.path.slice(0,source.path.lastIndexOf('/')):'';
+    let title='', busy=false;
+    element(this.contentEl,'h2','Create a linked note');
+    element(this.contentEl,'p','Creates one ordinary Markdown note with a link to the exact source bullet. The original bullet stays untouched. Use Objective Manager for tasks.');
+    const destination=element(this.contentEl,'p',`Folder: ${folder||'(vault root)'}`,'fjg-cr-status');
+    new Setting(this.contentEl).setName('Note title').addText(t=>t.onChange(v=>{title=v;destination.textContent=`Destination: ${folder?folder+'/':''}${title.trim()||'(title)'}.md`;}));
+    const alert=element(this.contentEl,'p','');alert.setAttribute('role','alert');
+    const save=button(this.contentEl,'Create note',async()=>{
+      if(busy)return;
+      busy=true;save.disabled=true;alert.textContent='';
+      try{
+        const file=await this.plugin.createLinkedNote(source,title);
+        this.close();
+        try {await this.app.workspace.getLeaf('tab').openFile(file);}
+        catch {new Notice(`Created ${file.name}; open it from the files list.`);}
+      }catch(error){alert.textContent=error.message;}
+      finally{busy=false;save.disabled=false;}
+    });
+  }
+  onClose(){this.contentEl.replaceChildren();}
+}
 class CaptureView extends ItemView {
-  constructor(leaf, plugin) { super(leaf); this.plugin = plugin; this.filters = freshFilters(); this.layout = 'list'; this.toolbarHidden = plugin.settings.hideToolbar; }
+  constructor(leaf, plugin) { super(leaf); this.plugin = plugin; this.filters = freshFilters(); this.mode = 'captures'; this.context = null; this.layout = 'list'; this.toolbarHidden = plugin.settings.hideToolbar; }
   getViewType() { return VIEW; }
   getDisplayText() { return 'Capture & Relate'; }
   getIcon() { return 'list-filter'; }
   async onOpen() { this.render(); }
   render() {
     const root = this.contentEl; root.replaceChildren(); root.classList.add('fjg-cr');
-    element(root, 'h2', this.filters.tag ? `Kind: ${this.filters.tag}` : 'Capture & Relate');
+    element(root, 'h2', 'Capture & Relate');
+    const tabs = element(root,'nav',undefined,'fjg-cr-tabs');
+    for(const [id,label] of [['captures','Captures'],['journal','Journal'],['connections','Connections']]){
+      const b = button(tabs,label,()=>{this.mode=id;this.render();});b.setAttribute('aria-pressed',String(this.mode===id));
+    }
+    if(this.mode==='connections'){this.renderConnections(root);return;}
+    if(this.mode==='journal'){this.renderJournal(root);return;}
+    if(this.filters.tag) element(root,'h3',`Kind: ${this.filters.tag}`);
     button(root, this.toolbarHidden ? 'Show filters' : 'Hide filters', () => {this.toolbarHidden = !this.toolbarHidden; this.render();});
     if (!this.toolbarHidden) {
       const controls = element(root, 'div', undefined, 'fjg-cr-controls');
@@ -286,7 +376,84 @@ class CaptureView extends ItemView {
       button(controls, 'Clear filters', () => {this.filters = freshFilters(); this.render();});
       button(controls, 'Refresh', () => this.plugin.scheduleRefresh());
     }
-    this.results = element(root, 'div'); this.renderResults();
+    const panels=element(root,'div',undefined,this.context?'fjg-cr-panels':'');
+    this.results = element(panels, 'div'); this.renderResults();
+    if(this.context)this.renderContext(panels);
+  }
+  setContext(row) {
+    this.context={path:row.path, id:row.uniqueId?row.id:'', date:core.journalDate(row)};
+    this.render();
+  }
+  label(row) {
+    return row.text.replace(/\s+\^[A-Za-z0-9-]+\s*$/, '').replace(/\s+#kind\/[A-Za-z0-9_-]+/g,'').replace(/\s+\[[A-Za-z][A-Za-z0-9 _-]{0,29}::[^\[\]\r\n]+\]/g,'');
+  }
+  sourceButton(parent,row) {
+    return button(parent,row.uniqueId?'Open original':'Open source note',()=>this.plugin.navigate(row));
+  }
+  renderJournal(root) {
+    const panels=element(root,'div',undefined,this.context?'fjg-cr-panels':'');
+    const main=element(panels,'div');
+    element(main,'h3','Journal feed');
+    element(main,'p','Tagged bullets from your selected notes. Originals stay in place.','fjg-cr-status');
+    const entries=core.journalRows(this.plugin.rows);
+    if(!entries.length)element(main,'p','No entries yet. Run Capture current bullet as journal or add #kind/journal to a scoped bullet.');
+    const feed=element(main,'div');
+    for(const row of entries.slice(0,200)){
+      const card=element(feed,'article',undefined,'fjg-cr-row');
+      element(card,'div',`${core.isPinned(row)?'Pinned · ':''}${core.journalDate(row)||'Undated'} · ${row.path}`,'fjg-cr-status');
+      element(card,'p',this.label(row));
+      const actions=element(card,'div',undefined,'fjg-cr-actions');
+      this.sourceButton(actions,row);
+      button(actions,row.uniqueId?'Context':'Note context',()=>this.setContext(row));
+      if(row.uniqueId)button(actions,'Create linked note',()=>new LinkedNoteModal(this.plugin,row).open());
+      if(row.uniqueId && row.editableLine && /^(true|false)$/i.test(row.fields.pinned||'')){
+        const pin=button(actions,core.isPinned(row)?'Unpin':'Pin',async()=>{
+          pin.disabled=true;
+          try {await this.plugin.updateField(row,'pinned',row.fields.pinned,String(!core.isPinned(row)));}
+          catch(error){new Notice(error.message); pin.disabled=false;}
+        });
+      }
+    }
+    if(entries.length>200)element(main,'p','Showing 200 entries. Use Captures and filters to find more.');
+    if(this.context)this.renderContext(panels);
+  }
+  renderConnections(root) {
+    const panels=element(root,'div',undefined,this.context?'fjg-cr-panels':'');
+    const main=element(panels,'div');
+    element(main,'h3','Linked notes');
+    element(main,'p','A list of notes linked from scoped captures, ranked by number of source bullets.','fjg-cr-status');
+    const targets=core.connectionTargets(this.plugin.rows);
+    if(!targets.length)element(main,'p','No resolved links in scoped captures yet.');
+    for(const {path,mentions} of targets.slice(0,200)){
+      const row=element(main,'div',undefined,'fjg-cr-row');
+      button(row,`${path} · ${mentions}`,()=>{this.context={path};this.render();});
+    }
+    if(targets.length>200)element(main,'p','Showing the first 200 linked notes.');
+    if(this.context)this.renderContext(panels);
+  }
+  renderContext(parent) {
+    const target=this.context;
+    const aside=element(parent,'aside',undefined,'fjg-cr-context'); aside.setAttribute('aria-label','Capture context');
+    element(aside,'h3','Context');
+    button(aside,'Close context',()=>{this.context=null;this.render();});
+    element(aside,'p',target.path+(target.id?' · exact bullet':' · whole note'),'fjg-cr-status');
+    const {incoming,outgoing}=core.contextRows(this.plugin.rows,target);
+    function list(title){const section=element(aside,'section');element(section,'h4',title);return section;}
+    const links=list('Links from here');
+    if(!outgoing.length)element(links,'p','None in scoped captures.','fjg-cr-status');
+    for(const {row,rel} of outgoing.slice(0,30))button(links,rel.link,()=>this.plugin.app.workspace.openLinkText(rel.link,row.path,true));
+    const mentions=list('Mentions from scoped captures');
+    if(!incoming.length)element(mentions,'p','No matching links.','fjg-cr-status');
+    const renderRows=(section,rows)=>{for(const row of rows.slice(0,30)){const item=element(section,'div',undefined,'fjg-cr-context-row');element(item,'span',this.label(row));this.sourceButton(item,row);}};
+    renderRows(mentions,incoming);
+    const current=target.id && this.plugin.rows.find(r=>r.path===target.path && r.uniqueId && r.id===target.id);
+    const day=target.id ? (current?core.journalDate(current):'') : target.date;
+    if(day){
+      const history=list('On this day in earlier years');
+      const rows=core.journalHistory(this.plugin.rows,day);
+      if(!rows.length)element(history,'p','No earlier journal entries for this date.','fjg-cr-status');
+      renderRows(history,rows);
+    }
   }
   renderResults() {
     const root = this.results; if (!root) return; root.replaceChildren();
@@ -306,6 +473,8 @@ class CaptureView extends ItemView {
       button(source, row.uniqueId ? 'Open original' : 'Open source note', () => this.plugin.navigate(row)).className = 'fjg-cr-source';
       if(row.uniqueId && row.editableLine && Object.keys(row.fields).length) button(source,'Edit field',()=>new FieldEditModal(this.plugin,row).open()).className='fjg-cr-source';
       for(const relation of row.relations.filter(x=>x.resolved)) button(source, 'Related: '+relation.link, () => this.plugin.app.workspace.openLinkText(relation.link,row.path,true)).className='fjg-cr-related';
+      button(source,row.uniqueId?'Context':'Note context',()=>this.setContext(row)).className='fjg-cr-source';
+      if(row.uniqueId)button(source,'Create linked note',()=>new LinkedNoteModal(this.plugin,row).open()).className='fjg-cr-source';
       if (row.uniqueId) button(source, 'Copy native embed', async () => { try { await navigator.clipboard.writeText(`![[${row.path}#^${row.id}]]`); new Notice('Native block embed copied.'); } catch {new Notice('Clipboard unavailable. Use the source block ID to create a native embed.');} });
     }
     if(rows.length>400) element(root,'p','Showing the first 400. Narrow your filters to see more.');
@@ -337,6 +506,10 @@ class CaptureRelatePlugin extends Plugin {
     this.addSettingTab(new ScopeSettings(this.app, this));
     this.addCommand({id: 'open-view', name: 'Open scoped capture view', callback: () => this.openTag('')});
     this.addCommand({id: 'capture-bullet', name: 'Capture or classify current bullet', editorCallback: (editor, view) => {const live=this.app.workspace.getActiveViewOfType(MarkdownView); if(live?.file && live.editor===editor && live.file.path===view?.file?.path) new CaptureModal(this, live, editor).open();}});
+    this.addCommand({id:'capture-journal',name:'Capture current bullet as journal',editorCallback:(editor,view)=>{const live=this.app.workspace.getActiveViewOfType(MarkdownView);if(live?.file && live.editor===editor && live.file.path===view?.file?.path)new CaptureModal(this,live,editor,'journal').open();}});
+    this.addCommand({id:'open-journal',name:'Open Journal feed',callback:()=>this.openView('journal')});
+    this.addCommand({id:'open-connections',name:'Open linked-note Connections',callback:()=>this.openView('connections')});
+    this.addCommand({id:'context-this-note',name:'Show Capture & Relate context for this note',checkCallback:checking=>{const view=this.app.workspace.getActiveViewOfType(MarkdownView);if(!view?.file)return false;if(!checking)void this.openView('connections',{path:view.file.path});return true;}});
     this.addCommand({id:'related-to-this-note',name:'Show captures linking to this note',editorCallback:(_editor,view)=>{if(view?.file) void this.openTag('',view.file.path);}});
     for (const event of ['create', 'modify', 'delete']) this.registerEvent(this.app.vault.on(event, () => this.scheduleRefresh()));
     this.registerEvent(this.app.vault.on('rename', (file, oldPath) => {
@@ -389,10 +562,59 @@ class CaptureRelatePlugin extends Plugin {
     if (!this.disposed && epoch === this.epoch) {this.rows = result; this.status = `${files.length} scoped notes${failed ? `; ${failed} unreadable` : ''}`; this.renderViews();}
   }
   renderViews() {for (const leaf of this.app.workspace.getLeavesOfType(VIEW)) leaf.view.render();}
-  async openTag(tag, relation = '') {let leaf = this.app.workspace.getLeavesOfType(VIEW)[0]; if (!leaf) {leaf = this.app.workspace.getLeaf('tab'); await leaf.setViewState({type: VIEW, active: true});} leaf.view.filters = {...freshFilters(),tag,relation}; leaf.view.render(); await this.app.workspace.revealLeaf(leaf);}
+  async findView() {
+    let leaf=this.app.workspace.getLeavesOfType(VIEW)[0];
+    if(!leaf){leaf=this.app.workspace.getLeaf('tab');await leaf.setViewState({type:VIEW,active:true});}
+    return leaf;
+  }
+  async openView(mode, context) {
+    const leaf=await this.findView();
+    leaf.view.mode=mode;
+    if(context)leaf.view.context=context;
+    leaf.view.render();
+    await this.app.workspace.revealLeaf(leaf);
+  }
+  async openTag(tag, relation = '') {
+    const leaf=await this.findView();
+    leaf.view.mode='captures';
+    leaf.view.filters={...freshFilters(),tag,relation};leaf.view.render();
+    await this.app.workspace.revealLeaf(leaf);
+  }
   sourceEditors(file){
     const views=this.app.workspace.getLeavesOfType('markdown');
     return [...new Set(views.filter(l=>l.view?.file===file && l.view.getMode?.()==='source' && l.view.editor).map(l=>l.view.editor))];
+  }
+  async createLinkedNote(row,title) {
+    const clean=String(title||'').trim().replace(/\.md$/i,'').trim();
+    if(!clean || clean.length>100 || clean.startsWith('.') || /[\\/:*?"<>|#^\[\]\r\n]/.test(clean)) throw Error('Enter a short note title without path or Markdown link characters.');
+    if(!row.uniqueId || !/^[A-Za-z0-9-]+$/.test(row.id||'')) throw Error('The original needs a unique block link.');
+    const file=this.app.vault.getAbstractFileByPath(row.path);
+    const verify=()=>{if(!file || this.disposed || file.path!==row.path || this.app.vault.getAbstractFileByPath(row.path)!==file || !core.inScope(row.path,this.settings))throw Error('The source moved or is no longer in scope. Refresh and try again.');};
+    verify();
+    const editors=this.sourceEditors(file);
+    if(editors.length>1)throw Error('The source is open for editing in more than one pane. Close the duplicate and try again.');
+    const raw=editors.length===1?editors[0].getValue():await this.app.vault.cachedRead(file);
+    verify();
+    const currentEditors=this.sourceEditors(file);
+    if(currentEditors.length!==editors.length || currentEditors[0]!==editors[0])throw Error('The source editor changed. Try again.');
+    const current=core.parseNote(raw,row.path,editors.length?null:listLines(this.app.metadataCache,file)).find(x=>x.id===row.id && x.uniqueId);
+    if(!current || current.text!==row.text)throw Error('The original bullet changed. Refresh before creating a note.');
+    // For an open editor, an unsaved anchor might never reach disk. Require a durable source link.
+    if(editors.length){
+      const disk=await this.app.vault.cachedRead(file);
+      verify();
+      const open=this.sourceEditors(file);
+      if(open.length!==1 || open[0]!==editors[0] || open[0].getValue()!==raw ||
+          !core.parseNote(disk,row.path,listLines(this.app.metadataCache,file)).some(x=>x.id===row.id && x.uniqueId && x.text===row.text))
+        throw Error('Save the original bullet first so its link works after reopening.');
+    }
+    const slash=row.path.lastIndexOf('/');
+    const dest=(slash<0?'':row.path.slice(0,slash+1))+clean+'.md';
+    if(this.app.vault.getAbstractFileByPath(dest))throw Error('A note already exists at this destination. Use a different name or link to it from the original.');
+    const link=this.app.fileManager.generateMarkdownLink(file,dest,'#^'+row.id,'Original capture');
+    // Vault.create refuses a concurrent name collision; never overwrites an existing file.
+    const kinds=current.tags.filter(tag=>/^[A-Za-z0-9_-]+$/.test(tag));
+    return this.app.vault.create(dest,`---\ncapture_kinds: ${JSON.stringify(kinds)}\n---\n\nSource: ${link}\n\n`);
   }
   async updateField(row,key,expected,value){
     if(!row.uniqueId || !Object.prototype.hasOwnProperty.call(row.fields,key)) throw Error('This result cannot safely be edited. Open the original.');
