@@ -180,3 +180,27 @@ test('unanchored context is visibly labeled as whole-note context', async ()=>{
   assert(walk(view.contentEl).some(e=>e.textContent===PATH+' · whole note'));
   h.plugin.onunload();
 });
+
+test('objective integration returns only scoped bullets resolved to the exact note and rechecks the live link', async ()=>{
+  const h=harness();await h.start();
+  const target={path:'Program A/Contact - Objective.md'},other={path:'Program B/Contact - Objective.md'};
+  h.files.push(target,other);
+  const original='- Good #kind/decision [[Exact|Contact]] [[Exact#Overview]] ^source\n- Other objective #kind/journal [[Wrong]] ^wrong\n- Unclassified [[Exact]]\n- Embed only #kind/idea ![[Exact]] ^embed';
+  h.data.set(PATH,original);
+  h.app.metadataCache.getFirstLinkpathDest=(text)=>text==='Exact'?target:text==='Wrong'?other:null;
+  await h.plugin.refresh();h.reads.length=0;
+  const related=h.plugin.objectiveCapturesV1(target.path);
+  assert.equal(related.total,1);
+  assert.equal(related.entries[0].sourcePath,PATH);
+  assert.deepEqual(h.reads,[]);
+  await related.entries[0].open();
+  assert.equal(h.opened.pop(),PATH+'#^source');
+  assert(h.reads.every(path=>path===PATH));
+  h.data.set(PATH,original.replace('[[Exact|Contact]] [[Exact#Overview]]','[[Wrong]]'));
+  await assert.rejects(related.entries[0].open(),/objective link changed/);
+  h.plugin.settings.folders=[];h.reads.length=0;
+  assert.equal(h.plugin.objectiveCapturesV1(target.path).total,0);
+  await assert.rejects(related.entries[0].open(),/no longer available/);
+  assert.deepEqual(h.reads,[]);
+  h.plugin.onunload();
+});

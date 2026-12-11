@@ -33,6 +33,10 @@ Disable the plugin to remove its UI. The Markdown remains. This is an early rele
 - **Create linked note** makes one explicitly named Markdown note beside the source, with its capture kinds and an exact source backlink. It does not copy prose, edit the source, create a task, overwrite an existing note, or expand the index. If you prefer an existing note, add its native link to the original bullet.
 - Use Obsidian's native Daily Notes and FJG Objective Manager for dates, task scheduling, and completion. This plugin does not create or update tasks, duplicate notes as records, ingest handwriting, or run agents.
 
+## Objective Manager
+
+When Objective Manager 0.30.58 or newer and this plugin are enabled, open an objective and expand **Related captures**. Only captured bullets in your existing scope with an Obsidian link that resolves to the exact objective note appear. Nothing is copied into Updates, and no action is created.
+
 ## Build and test
 
 ```sh

@@ -1,7 +1,7 @@
 {
   "id": "fjg-capture-relate",
   "name": "FJG Capture & Relate",
-  "version": "0.0.4",
+  "version": "0.0.5",
   "minAppVersion": "1.5.0",
   "description": "Scoped Markdown capture, journal, and connections with links to the source.",
   "author": "FJG",

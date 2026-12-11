@@ -580,6 +580,31 @@ class CaptureRelatePlugin extends Plugin {
     leaf.view.filters={...freshFilters(),tag,relation};leaf.view.render();
     await this.app.workspace.revealLeaf(leaf);
   }
+  objectiveCapturesV1(objectivePath) {
+    const path=core.normalizePath(objectivePath);
+    const objective=path.endsWith('.md') && this.app.vault.getAbstractFileByPath(path);
+    if(this.disposed || path!==objectivePath || !objective) return {total:0,entries:[]};
+    const hasLink = row=>row.relations.some(link=>link.target && this.app.metadataCache.getFirstLinkpathDest(link.target,row.path)?.path===path);
+    const matches=this.rows.filter(row=>row.path!==path && core.inScope(row.path,this.settings) &&
+      this.app.vault.getAbstractFileByPath(row.path) && hasLink(row));
+    return {total:matches.length,entries:matches.slice(0,40).map(row=>({
+      sourcePath:row.path,line:row.line+1,anchored:row.uniqueId,
+      preview:row.text.replace(/\s+\^[A-Za-z0-9-]+\s*$/,'').slice(0,280),
+      open:async()=>{
+        const file=this.app.vault.getAbstractFileByPath(row.path);
+        const valid=()=>!this.disposed && file && file.path===row.path && this.app.vault.getAbstractFileByPath(path)===objective &&
+          this.app.vault.getAbstractFileByPath(row.path)===file && core.inScope(row.path,this.settings);
+        if(!valid()) throw Error('This capture is no longer available. Reopen Related captures.');
+        const editors=this.sourceEditors(file);
+        if(editors.length>1)throw Error('This note is open for editing in multiple panes. Close one and try again.');
+        const text=editors.length===1?editors[0].getValue():await this.app.vault.cachedRead(file);
+        const current=core.parseNote(text,row.path,editors.length===1?null:listLines(this.app.metadataCache,file)).find(candidate=>
+          row.uniqueId ? candidate.uniqueId && candidate.id===row.id : candidate.line===row.line && candidate.text===row.text);
+        if(!valid() || !current || !hasLink(current)) throw Error('This capture or its objective link changed. Reopen Related captures.');
+        if(!await this.navigate(current)) throw Error('Could not open the source note.');
+      }
+    }))};
+  }
   sourceEditors(file){
     const views=this.app.workspace.getLeavesOfType('markdown');
     return [...new Set(views.filter(l=>l.view?.file===file && l.view.getMode?.()==='source' && l.view.editor).map(l=>l.view.editor))];
@@ -642,10 +667,10 @@ class CaptureRelatePlugin extends Plugin {
   }
   async navigate(row) {
     const file = this.app.vault.getAbstractFileByPath(row.path);
-    if (!file || !core.inScope(row.path, this.settings)) {new Notice('Source changed; refresh the view.'); return;}
+    if (this.disposed || !file || !core.inScope(row.path, this.settings)) {new Notice('Source changed; refresh the view.'); return false;}
     // Recheck anchor uniqueness immediately before navigating; stale rows never select an ambiguous ID.
     try {const editors=this.sourceEditors(file); const noteText=editors.length===1?editors[0].getValue():await this.app.vault.cachedRead(file);
-      const rows = editors.length===1 ? [core.findOriginal(noteText,row.path,row.id)].filter(Boolean) : core.parseNote(noteText, row.path, listLines(this.app.metadataCache,file)); if (this.disposed || file.path!==row.path || !core.inScope(row.path,this.settings)) return; const current = rows.find(r => r.id === row.id && r.uniqueId);
+      const rows = editors.length===1 ? [core.findOriginal(noteText,row.path,row.id)].filter(Boolean) : core.parseNote(noteText, row.path, listLines(this.app.metadataCache,file)); if (this.disposed || file.path!==row.path || !core.inScope(row.path,this.settings)) return false; const current = rows.find(r => r.id === row.id && r.uniqueId);
       if (row.uniqueId && current) {
         // A native block link opens Reading view at the anchor. In source
         // mode put the caret on the verified bullet as well, including an
@@ -666,7 +691,8 @@ class CaptureRelatePlugin extends Plugin {
         new Notice('No unique block link was found. Opening the source note.');
         await this.app.workspace.getLeaf('tab').openFile(file);
       }
-    } catch {new Notice('Could not open the source note.');}
+      return true;
+    } catch {new Notice('Could not open the source note.');return false;}
   }
   onunload() {this.disposed = true; this.epoch++; clearTimeout(this.timer); this.rows = []; this.app.workspace.detachLeavesOfType(VIEW);}
 }
