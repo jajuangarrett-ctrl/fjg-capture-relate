@@ -1,0 +1,112 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const {DEFAULT_FOLDER} = require('../core.cjs');
+const PATH = `${DEFAULT_FOLDER}/Fictional.md`;
+function harness(saved) {
+  const callbacks = {}, reads = [], notices = [], opened = [], modals = [], settings = [], dom = [];
+  class El {constructor(tag) {this.tag = tag; this.children = []; this.listeners = {}; this.classList = {add() {}};} appendChild(e) {this.children.push(e);} replaceChildren() {this.children = [];} setAttribute(k,v) {this[k] = v;} addEventListener(k,fn) {this.listeners[k] = fn;} }
+  class Plugin {async loadData() {return saved;} async saveData(d) {this.saved = d;} registerView(t,f) {this.factory = f;} addSettingTab() {} addCommand(c) {(this.commands ||= []).push(c);} registerEvent(e) {(this.events ||= []).push(e);} registerMarkdownPostProcessor(fn) {this.processor = fn;} registerDomEvent(el,event,fn) {dom.push({el,event,fn});} }
+  class Modal {constructor(app) {this.app = app; this.contentEl = new El('modal'); modals.push(this);} open() {this.onOpen();} close() {this.onClose();} }
+  class ItemView {constructor(leaf) {this.leaf = leaf; this.contentEl = new El('view');} }
+  class Setting {constructor() {settings.push(this);} setName(n) {this.name = n; return this;} setDesc() {return this;} control(fn) {const x = {addOption() {return this;}, setValue() {return this;}, onChange: f => {this.change = f; return x;}}; fn(x); return this;} addText(fn) {return this.control(fn);} addTextArea(fn) {return this.control(fn);} addDropdown(fn) {return this.control(fn);} addToggle(fn) {return this.control(fn);} }
+  class MarkdownView {}
+  const obsidian = {Plugin, Modal, ItemView, Setting, MarkdownView, PluginSettingTab: class {}, Notice: class {constructor(s) {notices.push(s);}}, MarkdownRenderChild: class {registerDomEvent(el,event,fn) {dom.push({el,event,fn});}}};
+  const files = [{path: PATH}, {path: 'Private/Unrelated.md'}, {path: `${DEFAULT_FOLDER}/Sub/Excluded.md`}];
+  const data = new Map([[PATH, '- Fictional fair #kind/event [[Garden#^fair]] ^unique']]);
+  const leaves = [];
+  const app = {vault: {getMarkdownFiles: () => files, cachedRead: async f => {reads.push(f.path); if (!data.has(f.path)) throw Error('Excluded file read'); return data.get(f.path);}, getAbstractFileByPath: p => files.find(f => f.path === p), on: (e,f) => {callbacks[e] = f; return e;}}, metadataCache: {getFirstLinkpathDest: t => t === 'Garden' ? {path: 'Garden.md'} : null, on: (e,f) => {callbacks[e] = f; return e;}}, workspace: {getLeavesOfType: () => leaves, getLeaf: () => ({openFile: async f => opened.push(f.path)}), openLinkText: async p => opened.push(p), detachLeavesOfType() {leaves.length = 0;}, getActiveViewOfType: () => app.active}};
+  const context = {module: {exports: {}}, require: name => {assert.equal(name, 'obsidian'); return obsidian;}, setTimeout, clearTimeout, document: {createElement: t => new El(t)}, crypto: {randomUUID: () => 'mock-id'}};
+  vm.runInNewContext(fs.readFileSync('main.js', 'utf8'), context);
+  const plugin = new context.module.exports(); plugin.app = app;
+  const start = async () => {await plugin.onload(); clearTimeout(plugin.timer); await plugin.refresh();};
+  const capture = () => {let text = '- Fictional plan', cursor = {line: 0, ch: 3}; const editor = {getValue: () => text, getCursor: () => cursor, lastLine: () => text.split('\n').length - 1, getLine: n => text.split('\n')[n], replaceRange: v => text = v}; const view = {file: files[0], editor}; app.active = view; plugin.commands.find(c => c.id === 'capture-bullet').editorCallback(editor, view); const modal = modals.at(-1); return {modal, submit: () => modal.contentEl.children.find(e => e.textContent === 'Save capture').listeners.click(), text: () => text, move: () => cursor = {line: 0, ch: 5}, edit: () => text += ' changed', view};};
+  return {plugin, app, start, reads, files, data, callbacks, notices, opened, capture, settings, dom, leaves};
+}
+test('bundle loads offline, registers commands/events, reads exact scope and resolves relations', async () => {
+  const h = harness(); await h.start();
+  assert.deepEqual(h.reads, [PATH]); assert.equal(h.plugin.rows.length, 1); assert.equal(h.plugin.rows[0].relations[0].resolved, 'Garden.md');
+  assert.equal(h.plugin.commands.length, 3); assert.deepEqual(Object.keys(h.callbacks).sort(), ['create','delete','modify','rename','resolved']);
+  h.plugin.onunload(); assert.equal(h.plugin.rows.length, 0);
+});
+test('stale asynchronous refresh cannot replace newer results or publish after unload', async () => {
+  const h = harness(); await h.start(); let release;
+  h.app.vault.cachedRead = () => new Promise(resolve => release = resolve);
+  const old = h.plugin.refresh();
+  h.plugin.settings.folders = []; await h.plugin.refresh(); release('- stale #kind/event'); await old;
+  assert.equal(h.plugin.rows.length, 0);
+  h.plugin.settings.folders = [DEFAULT_FOLDER]; const pending = h.plugin.refresh(); h.plugin.onunload(); release('- late #kind/event'); await pending; assert.equal(h.plugin.rows.length, 0);
+});
+test('source navigation rechecks duplicate anchors and handles unanchored rows', async () => {
+  const h = harness(); await h.start(); const row = h.plugin.rows[0];
+  await h.plugin.navigate(row); assert.equal(h.opened.pop(), `${PATH}#^unique`);
+  h.data.set(PATH, '- Fictional fair #kind/event ^unique\nParagraph ^unique'); await h.plugin.navigate(row); assert.equal(h.opened.pop(), PATH);
+  await h.plugin.navigate({...row, id: '', uniqueId: false}); assert.equal(h.opened.pop(), PATH); h.plugin.onunload();
+});
+test('capture submits once, preserves source and cancels editor/cursor/file changes', async () => {
+  const h = harness(); await h.start();
+  for (const change of ['move', 'edit', 'file']) {const c = h.capture(); h.settings.findLast(s => s.name === 'Kind').change('event'); if (change === 'file') h.app.active = {}; else c[change](); const before = c.text(); c.submit(); assert.equal(c.text(), before); assert.match(h.notices.at(-1), /Source or cursor changed/);}
+  const c = h.capture(); h.settings.findLast(s => s.name === 'Kind').change('event'); const submit = c.modal.contentEl.children.find(e => e.textContent === 'Save capture').listeners.click; submit(); submit();
+  assert.equal(c.text(), '- Fictional plan #kind/event ^fjg-mock-id'); h.plugin.onunload();
+});
+test('out-of-scope capture requires explicit exact-note consent; saved data contains no content', async () => {
+  const h = harness({folders: [], notes: []}); await h.start(); assert.equal(h.reads.length, 0);
+  const c = h.capture(); h.settings.findLast(s => s.name === 'Kind').change('event'); c.submit(); assert.match(h.notices.at(-1), /Include|include/); assert.equal(c.text(), '- Fictional plan');
+  h.settings.findLast(s => s.name === 'Include this exact note in the index').change(true); c.submit(); await h.plugin.saves;
+  assert.equal(h.plugin.saved.notes[0], PATH); assert.deepEqual(Object.keys(h.plugin.saved).sort(), ['folders', 'hideToolbar', 'notes']); h.plugin.onunload();
+});
+test('rename preserves exact-note consent and deletion refresh removes rows', async () => {
+  const h = harness({folders: [], notes: [PATH]}); await h.start(); h.files[0].path = 'Moved/Fictional.md'; h.data.set(h.files[0].path, h.data.get(PATH)); h.callbacks.rename(h.files[0], PATH); clearTimeout(h.plugin.timer); await h.plugin.refresh();
+  assert.equal(h.plugin.settings.notes[0], 'Moved/Fictional.md'); assert.equal(h.plugin.rows[0].path, 'Moved/Fictional.md');
+  h.files.shift(); h.callbacks.delete(); clearTimeout(h.plugin.timer); await h.plugin.refresh(); assert.equal(h.plugin.rows.length, 0); h.plugin.onunload();
+});
+test('postprocessor touches only scoped native kind tags and registers cleanup-owned handlers', async () => {
+  const h = harness(); await h.start(); const anchors = ['#kind/event', '#other', '#kind/event/nested'].map(href => ({getAttribute: () => href, replaceWith(chip){this.chip=chip;}}));
+  h.plugin.processor({querySelectorAll: () => anchors}, {sourcePath: PATH});
+  assert.equal(anchors[0].chip['data-fjg-kind'],'event'); assert.equal(anchors[1].chip,undefined);
+  const excluded={getAttribute:()=> '#kind/event',replaceWith(){throw Error('Outside scope');}};
+  h.plugin.processor({querySelectorAll: () => [excluded]}, {sourcePath:'Private/Unrelated.md'});
+  anchors[0].chip.getAttribute = key=>anchors[0].chip[key];
+  let opened=null; h.plugin.openTag=x=>opened=x;
+  h.dom[0].fn({target:{closest:()=>anchors[0].chip},preventDefault(){},stopPropagation(){}});
+  assert.equal(opened,'event'); h.plugin.onunload();
+});
+test('list/table views render with accessible filters and a recoverable hidden toolbar', async () => {
+  const h = harness(); await h.start(); const view = h.plugin.factory({}); await view.onOpen();
+  const walk = e => [e, ...e.children.flatMap(walk)]; assert(walk(view.contentEl).some(e => e['aria-label'] === 'Relationship'));
+  view.layout = 'table'; view.renderResults(); assert(walk(view.contentEl).some(e => e.tag === 'table'));
+  view.toolbarHidden = true; view.render(); assert(walk(view.contentEl).some(e => e.textContent === 'Show filters')); assert(!walk(view.contentEl).some(e => e.tag === 'input')); h.plugin.onunload();
+});
+test('read errors are bounded and reported without retaining stale note content', async () => {
+  const h = harness(); await h.start(); h.data.delete(PATH); await h.plugin.refresh();
+  assert.equal(h.plugin.rows.length, 0); assert.equal(h.plugin.status, '1 scoped notes; 1 unreadable'); h.plugin.onunload();
+});
+test('metadata resolution never causes target note body reads', async () => {
+  const h = harness(); await h.start(); assert.equal(h.plugin.rows[0].relations[0].resolved, 'Garden.md');
+  assert(!h.reads.includes('Garden.md')); h.plugin.onunload();
+});
+
+test('closed file uses atomic processing, refuses an open-buffer race, and preserves unrelated text',async()=>{
+ const h=harness();await h.start();
+ const source=h.files[0];let s='Intro\n- Sample #kind/idea [status:: old] ^a\nLast';let processed=0;
+ h.app.vault.process=async(f,fn)=>{assert.equal(f,source);s=fn(s);processed++};const row={path:source.path,id:'a',uniqueId:true,fields:{status:'old'}};
+ await h.plugin.updateField(row,'status','old','new');assert.equal(s,'Intro\n- Sample #kind/idea [status:: new] ^a\nLast');assert.equal(processed,1);
+ await assert.rejects(h.plugin.updateField(row,'status','old','lost'),/changed/);
+ h.app.vault.process=async(f,fn)=>{h.leaves.push({view:{file:source,getMode:()=> 'source',editor:{}}});s=fn(s);};
+ await assert.rejects(h.plugin.updateField(row,'status','new','lost'),/opened during/);assert.match(s,/status:: new/);
+ h.plugin.onunload();
+});
+test('an open note changes only its current editor range; conflicting open panes refuse the edit',async()=>{
+ const h=harness();await h.start();const file=h.files[0];
+ const s='- Sample #kind/idea [status:: old] ^a';let range;
+ h.app.vault.process=async()=>{throw Error('Unexpected disk write');};
+ const editor={getValue:()=>s,replaceRange:(value,from,to)=>range={value,from,to}};
+ h.leaves.push({view:{file,editor,getMode:()=> 'source'}});
+ const row={path:file.path,id:'a',uniqueId:true,fields:{status:'old'}};
+ await h.plugin.updateField(row,'status','old','new');assert.equal(range.value,'new');assert.equal(s.slice(range.from.ch,range.to.ch),'old');
+ h.leaves.push({view:{file,editor:{},getMode:()=> 'source'}});
+ await assert.rejects(h.plugin.updateField(row,'status','old','new'),/more than one pane/);
+ h.plugin.onunload();
+});

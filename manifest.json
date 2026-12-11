@@ -1,0 +1,9 @@
+{
+  "id": "fjg-capture-relate",
+  "name": "FJG Capture & Relate",
+  "version": "0.0.3",
+  "minAppVersion": "1.5.0",
+  "description": "Local Markdown-first scoped capture and relation views. Original prototype.",
+  "author": "FJG",
+  "isDesktopOnly": false
+}
