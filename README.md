@@ -17,10 +17,11 @@ Run **Capture or classify current bullet** in an editable Markdown note; add a k
 - Keep the workshop check-in near the entrance. #kind/decision [[Workshop Plan]] [status:: proposed] ^check-in
 ```
 
-In Reading view, click the kind chip, or run **Open scoped capture view** in any mode. Filter by kind, text, folder, relationship, or field. **Show captures linking to this note** finds matching bullets that explicitly link to the active note.
+In Reading view, click the kind chip, or run **Open scoped capture view** to browse or search tags and see their match counts. Open a tag to see captures grouped by source note. Notes with a matching Tags property and documents linked from matching bullets appear in separate sections. Native PDF page links are kept. Scope remains explicit and unchanged; only the currently scoped notes are read.
+
+Tap a capture to open its original bullet (or its note if no unique block ID exists). The results stay open; a wide panel can open a source pane alongside them. Use **⋯** for field edits, context, and reuse. **All captures → Show filters** restores the kind, text, folder, relationship, field and table controls. **Show captures linking to this note** still finds bullets that explicitly link to the active note.
 
 - **Edit field** is available on an unambiguously anchored bullet with a field (deeply indented bullets open at source instead). Pick one field and save. The plugin changes only that value on the original bullet. It refuses an edit on a stale value, a missing or ambiguous anchor or field, or conflicting open editor panes. To change prose, edit the original. These note fields are not Objective Manager statuses or deadlines.
-- **Open original** jumps to the uniquely anchored bullet while leaving the results open. A result without a verified anchor has **Open source note** instead.
 - **Copy native embed** lets you display a reference to a block in another note without copying the text.
 
 Disable the plugin to remove its UI. The Markdown remains. This is an early release; tested in desktop Obsidian with a disposable vault. An iPhone Duo hardware test and sync conflict test have not been run. Reading-view tag buttons do not replace Obsidian's Live Preview tag behavior.

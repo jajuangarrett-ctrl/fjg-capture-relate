@@ -75,9 +75,13 @@ test('postprocessor touches only scoped native kind tags and registers cleanup-o
 });
 test('list/table views render with accessible filters and a recoverable hidden toolbar', async () => {
   const h = harness(); await h.start(); const view = h.plugin.factory({}); await view.onOpen();
-  const walk = e => [e, ...e.children.flatMap(walk)]; assert(walk(view.contentEl).some(e => e['aria-label'] === 'Relationship'));
+  const walk = e => [e, ...e.children.flatMap(walk)];
+  assert(!walk(view.contentEl).some(e=>e['aria-label']==='Relationship'));
+  walk(view.contentEl).find(e=>e.textContent==='All captures').listeners.click();
+  walk(view.contentEl).find(e=>e.textContent==='Show filters').listeners.click();
+  assert(walk(view.contentEl).some(e => e['aria-label'] === 'Relationship'));
   view.layout = 'table'; view.renderResults(); assert(walk(view.contentEl).some(e => e.tag === 'table'));
-  view.toolbarHidden = true; view.render(); assert(walk(view.contentEl).some(e => e.textContent === 'Show filters')); assert(!walk(view.contentEl).some(e => e.tag === 'input')); h.plugin.onunload();
+  view.toolbarHidden = true; view.render(); assert(walk(view.contentEl).some(e => e.textContent === 'Show filters')); assert(!walk(view.contentEl).some(e => e['aria-label'] === 'Filter text')); h.plugin.onunload();
 });
 test('read errors are bounded and reported without retaining stale note content', async () => {
   const h = harness(); await h.start(); h.data.delete(PATH); await h.plugin.refresh();
@@ -176,6 +180,7 @@ test('unanchored context is visibly labeled as whole-note context', async ()=>{
   await h.plugin.refresh();
   const view=h.plugin.factory({});await view.onOpen();
   const walk=e=>[e,...e.children.flatMap(walk)];
+  walk(view.contentEl).find(e=>e.textContent==='All captures').listeners.click();
   walk(view.contentEl).find(e=>e.textContent==='Note context').listeners.click();
   assert(walk(view.contentEl).some(e=>e.textContent===PATH+' · whole note'));
   h.plugin.onunload();
@@ -202,5 +207,51 @@ test('objective integration returns only scoped bullets resolved to the exact no
   assert.equal(h.plugin.objectiveCapturesV1(target.path).total,0);
   await assert.rejects(related.entries[0].open(),/no longer available/);
   assert.deepEqual(h.reads,[]);
+  h.plugin.onunload();
+});
+
+test('tag browser groups scoped captures, separates property-tagged notes and dedupes resolved PDFs',async()=>{
+  const h=harness({folders:[DEFAULT_FOLDER,'Other'],notes:[]});
+  const one=PATH, two='Other/Fictional.md', docs='Reference/Example.pdf';
+  h.files.push({path:two});h.data.set(one,'- First question #kind/question ![[Example.pdf#page=4]] ^first');
+  h.data.set(two,'- Second question #kind/question [PDF](Example.pdf)');
+  const pos={start:{line:0}};
+  h.app.metadataCache.getFileCache=f=>({listItems:[{position:pos}],frontmatter:f.path===two?{tags:['kind/Question','other']}:undefined,
+    embeds:f.path===one?[{position:pos,link:'Example.pdf#page=4'}]:[],
+    links:f.path===two?[{position:pos,link:'Example.pdf'}]:[]});
+  h.app.metadataCache.getFirstLinkpathDest=t=>t==='Example.pdf'?{path:docs}:null;
+  await h.start();
+  assert.deepEqual(h.reads,[one,two]);assert.equal(h.plugin.objectiveCapturesV1(docs).total,0);
+  const view=h.plugin.factory({}); await view.onOpen();
+  const walk=e=>[e,...e.children.flatMap(walk)]; const nodes=()=>walk(view.contentEl);
+  const search=nodes().find(e=>e['aria-label']==='Search tags');
+  search.value='quest';search.listeners.input();assert(!nodes().some(e=>e['aria-label']==='Other, 1 match'));
+  view.contentEl.scrollTop=41;
+  nodes().find(e=>e['aria-label']==='Question, 3 matches').listeners.click();
+  assert.equal(nodes().filter(e=>e.tag==='h5'&&e.textContent==='Fictional').length,2);
+  assert(nodes().some(e=>e.textContent==='Tagged notes'));
+  assert(nodes().some(e=>e.textContent==='Linked documents'));
+  const doc=nodes().find(e=>e.className==='fjg-cr-result-title'&&e.textContent==='Example.pdf');
+  assert.equal(doc.title,docs+'#page=4');
+  assert.equal(nodes().filter(e=>e.className==='fjg-cr-result-title'&&e.textContent==='Example.pdf').length,1);
+  await nodes().find(e=>e.tag==='button'&&e.textContent.startsWith('First question')).listeners.click();
+  assert.equal(h.opened.at(-1),one+'#^first');
+  await nodes().find(e=>e.tag==='button'&&e.textContent.startsWith('Second question')).listeners.click();
+  assert.equal(h.opened.at(-1),two);
+  assert(nodes().some(e=>e.textContent==='Linked documents'));
+  nodes().find(e=>e['aria-label']==='Back to tags').listeners.click();
+  assert.equal(nodes().find(e=>e['aria-label']==='Search tags').value,'quest');
+  assert.equal(view.contentEl.scrollTop,41);
+  h.plugin.onunload();
+});
+test('a wide result view reuses its adjacent source pane without replacing the tag view',async()=>{
+  const h=harness(); await h.start(); const ws=h.app.workspace;
+  const calls=[];const source={openFile:async(file,state)=>calls.push([file.path,state]),view:{file:h.files[0]}};
+  const from={view:{}};let splits=0;
+  ws.createLeafBySplit=(leaf,direction)=>{assert.equal(leaf,from);assert.equal(direction,'vertical');splits++;h.leaves.push(source);return source;};
+  ws.revealLeaf=async leaf=>assert.equal(leaf,source);
+  await h.plugin.openDocument(PATH,'^unique',from,900);
+  await h.plugin.openDocument(PATH,'',from,450);
+  assert.equal(splits,1);assert.equal(calls[0][1].eState.subpath,'#^unique');assert.equal(calls.length,2);
   h.plugin.onunload();
 });
