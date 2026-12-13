@@ -11,7 +11,7 @@ function harness(saved) {
   class Plugin {async loadData() {return saved;} async saveData(d) {this.saved = d;} registerView(t,f) {this.factory = f;} addSettingTab() {} addCommand(c) {(this.commands ||= []).push(c);} registerEvent(e) {(this.events ||= []).push(e);} registerMarkdownPostProcessor(fn) {this.processor = fn;} registerDomEvent(el,event,fn) {dom.push({el,event,fn});} }
   class Modal {constructor(app) {this.app = app; this.contentEl = new El('modal'); modals.push(this);} open() {this.onOpen();} close() {this.onClose();} }
   class ItemView {constructor(leaf) {this.leaf = leaf; this.contentEl = new El('view');} }
-  class Setting {constructor() {settings.push(this);} setName(n) {this.name = n; return this;} setDesc() {return this;} control(fn) {const x = {addOption() {return this;}, setValue() {return this;}, onChange: f => {this.change = f; return x;}}; fn(x); return this;} addText(fn) {return this.control(fn);} addTextArea(fn) {return this.control(fn);} addDropdown(fn) {return this.control(fn);} addToggle(fn) {return this.control(fn);} }
+  class Setting {constructor() {settings.push(this);} setName(n) {this.name = n; return this;} setDesc() {return this;} control(fn) {const x = {addOption() {return this;}, setValue() {return this;}, onChange: f => {this.change = f; return x;}}; fn(x); return this;} addButton(fn) {fn({setButtonText(){return this;},onClick(){return this;}});return this;} addText(fn) {return this.control(fn);} addTextArea(fn) {return this.control(fn);} addDropdown(fn) {return this.control(fn);} addToggle(fn) {return this.control(fn);} }
   class MarkdownView {}
   const obsidian = {Plugin, Modal, ItemView, Setting, MarkdownView, PluginSettingTab: class {}, Notice: class {constructor(s) {notices.push(s);}}, MarkdownRenderChild: class {registerDomEvent(el,event,fn) {dom.push({el,event,fn});}}};
   const files = [{path: PATH}, {path: 'Private/Unrelated.md'}, {path: `${DEFAULT_FOLDER}/Sub/Excluded.md`}];
@@ -28,7 +28,7 @@ function harness(saved) {
 test('bundle loads offline, registers commands/events, reads exact scope and resolves relations', async () => {
   const h = harness(); await h.start();
   assert.deepEqual(h.reads, [PATH]); assert.equal(h.plugin.rows.length, 1); assert.equal(h.plugin.rows[0].relations[0].resolved, 'Garden.md');
-  assert.equal(h.plugin.commands.length, 7); assert.deepEqual(Object.keys(h.callbacks).sort(), ['create','delete','modify','rename','resolved']);
+  assert.equal(h.plugin.commands.length, 9); assert.deepEqual(Object.keys(h.callbacks).sort(), ['create','delete','modify','rename','resolved']);
   h.plugin.onunload(); assert.equal(h.plugin.rows.length, 0);
 });
 test('stale asynchronous refresh cannot replace newer results or publish after unload', async () => {
@@ -254,4 +254,23 @@ test('a wide result view reuses its adjacent source pane without replacing the t
   await h.plugin.openDocument(PATH,'',from,450);
   assert.equal(splits,1);assert.equal(calls[0][1].eState.subpath,'#^unique');assert.equal(calls.length,2);
   h.plugin.onunload();
+});
+
+test('Today & Related shows due and linked captures without reading more files', async()=>{
+  const h=harness();await h.start();
+  h.data.set(PATH,'- Review referral form #kind/decision [review:: 2020-03-08] [[Garden]] ^review\n- Not yet #kind/question [review:: 2090-08-10] ^later');
+  await h.plugin.refresh();const initialReads=h.reads.length;
+  const view=h.plugin.factory({});view.mode='today';view.context={path:'Garden.md'};view.render();
+  const walk=e=>[e,...e.children.flatMap(walk)];const labels=walk(view.contentEl).map(e=>e.textContent);
+  assert(labels.includes('Tags'));assert(labels.includes('Review today'));assert(labels.includes('Related to Garden'));
+  assert(!labels.includes('Not yet'));assert.equal(h.reads.length,initialReads);
+  const root=new view.contentEl.constructor('div');const stop=h.plugin.mountTodayRelatedV1(root,'Garden.md',{});
+  assert(root.children.length>0);stop();assert.equal(root.children.length,0);h.plugin.onunload();
+});
+
+test('saved views load and persist filter settings without capture content', async()=>{
+  const h=harness({views:[{name:'Questions to review',filters:{tag:'question',reviewBy:'today',unknown:'secret'}},{name:'',filters:{tag:'reference'}}]});
+  await h.start();await h.plugin.persist();
+  assert.equal(h.plugin.saved.views.length,1);assert.equal(h.plugin.saved.views[0].filters.reviewBy,'today');
+  assert.equal(h.plugin.saved.views[0].filters.unknown,undefined);h.plugin.onunload();
 });

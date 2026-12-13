@@ -1,6 +1,6 @@
-const {Plugin, ItemView, Modal, Setting, PluginSettingTab, MarkdownView, Notice} = require('obsidian');
+const {Plugin, ItemView, Modal, Setting, PluginSettingTab, MarkdownView, Notice, FuzzySuggestModal} = require('obsidian');
 const VIEW = 'fjg-capture-relate-view';
-const defaults = () => ({folders: [core.DEFAULT_FOLDER], notes: [], hideToolbar: false});
+const defaults = () => ({folders: [core.DEFAULT_FOLDER], notes: [], hideToolbar: false, views: []});
 function listLines(cache, file) {
   const metadata = cache.getFileCache?.(file);
   return metadata ? new Set((metadata.listItems || []).map(item=>item.position.start.line)) : null;
@@ -14,8 +14,27 @@ function propertyTags(cache) {
     .filter(t=>/^[\p{L}\p{N}_-]+(?:\/[\p{L}\p{N}_-]+)*$/u.test(t)))];
 }
 const freshFilters = () => ({tag: '', text: '', folder: '', relation: '', field: '', fieldValue: ''});
-function element(parent, tag, text, cls) { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; parent.appendChild(e); return e; }
-function button(parent, text, action) { const b = element(parent, 'button', text); b.type = 'button'; b.addEventListener('click', action); return b; }
+function element(parent, tag, text, cls) { const e = (parent.ownerDocument || document).createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; parent.appendChild(e); return e; }
+function button(parent, text, action) { const b = element(parent, 'button', text); b.type = 'button'; b.setAttribute('data-ignore-swipe','true'); b.addEventListener('click', action); return b; }
+const standardKinds = [['decision','Decision'],['question','Question'],['reference','Reference'],['journal','Journal']];
+const kindHint = {
+  decision:'Capture what was decided. Link the program or objective it affects.',
+  question:'Capture what needs an answer. Add a review date if you want it to resurface.',
+  reference:'Capture why this is worth keeping, and link the related note.',
+  journal:'Capture what happened today. Entry date and pin are under More fields.'
+};
+function objectivePlugin(app) {return app.plugins?.getPlugin?.('fjg-task-manager');}
+function captureTitle(row, removeRelations=false) {
+  return row.text.replace(/\s+\^[A-Za-z0-9-]+\s*$/,'')
+    .replace(/\s+#kind\/[A-Za-z0-9_-]+/g,'').replace(/\s+\[[A-Za-z][A-Za-z0-9 _-]{0,29}::[^\[\]\r\n]+\]/g,'')
+    .replace(/\[\[([^\]]+)\]\]/g,(_m,link)=>removeRelations?'':link.includes('|')?link.split('|').at(-1):shortPath(link.split('#')[0])).trim();
+}
+class RelationPicker extends (FuzzySuggestModal || Modal) {
+  constructor(app, files, chosen, prompt) {super(app);this.files=files;this.chosen=chosen;this.setPlaceholder(prompt);}
+  getItems(){return this.files;}
+  getItemText(file){return file.path;}
+  onChooseItem(file){this.chosen(file);}
+}
 class CaptureModal extends Modal {
   constructor(plugin, view, editor = view.editor, preset = '') {
     super(plugin.app); this.plugin = plugin; this.view = view; this.editor = editor; this.file = view.file;
@@ -27,15 +46,37 @@ class CaptureModal extends Modal {
     element(this.contentEl, 'p', `Source: ${this.path}, line ${this.cursor.line + 1}. Submit explicitly; source edits or cursor changes cancel capture.`);
     const allowedLines = listLines(this.app.metadataCache, this.file);
     let mode = (allowedLines ? allowedLines.has(this.cursor.line) : /^ {0,3}[-+*]\s+/.test(this.snapshot.split('\n')[this.cursor.line])) ? 'current' : 'new';
-    let content = '', tag = this.preset, relation = '', status = '', review = '', date = '', pinned = false, pinEdited = false, optIn = false;
+    let content = '', tag = this.preset, relation = '', program = '', kindInput, status = '', review = '', date = '', pinned = false, pinEdited = false, optIn = false;
     new Setting(this.contentEl).setName('Capture').addDropdown(d => d.addOption('current', 'Classify current bullet').addOption('new', 'New bullet below cursor').setValue(mode).onChange(v => mode = v));
     new Setting(this.contentEl).setName('New bullet text').addText(t => t.onChange(v => content = v));
-    new Setting(this.contentEl).setName('Kind').setDesc('For example: journal, event, or idea').addText(t => t.setValue(tag).onChange(v => tag = v));
-    new Setting(this.contentEl).setName('Related note or anchor').setDesc('Optional: Example note#^block-id. Stored as a native wikilink.').addText(t => t.onChange(v => relation = v));
-    new Setting(this.contentEl).setName('Status (optional)').setDesc('A note field only, not an Objective Manager status.').addText(t => t.onChange(v => status = v));
-    new Setting(this.contentEl).setName('Review date (optional)').setDesc('YYYY-MM-DD; tracked here as note context, not a deadline.').addText(t => t.onChange(v => review = v));
-    new Setting(this.contentEl).setName('Entry date (optional)').setDesc('Add YYYY-MM-DD or leave blank for dated daily notes. Change an existing date with Edit field.').addText(t => t.onChange(v => date = v));
-    new Setting(this.contentEl).setName('Pin in Journal').setDesc('For new journal entries. Existing pin values can be changed from the feed.').addToggle(t => t.setValue(false).onChange(v => {pinned = v;pinEdited=true;}));
+    const kinds=element(this.contentEl,'div',undefined,'fjg-cr-actions fjg-cr-kind-presets');
+    const pills=[];
+    let hint;
+    const setKind=value=>{tag=value;kindInput?.setValue(value);for(const [id,b] of pills)b.setAttribute('aria-pressed',String(id===value));if(hint)hint.textContent=kindHint[value]||'';};
+    for(const [id,label] of standardKinds){const b=button(kinds,label,()=>setKind(id));b.setAttribute('aria-pressed',String(id===tag));pills.push([id,b]);}
+    hint=element(this.contentEl,'p',kindHint[tag]||'','fjg-cr-status');
+    new Setting(this.contentEl).setName('Kind').setDesc('Choose a type above or enter your own.').addText(t => {kindInput=t;t.setValue(tag).onChange(setKind);});
+    let relationText;
+    new Setting(this.contentEl).setName('Related note or anchor').setDesc('Optional. Search by note name or enter a note#anchor.')
+      .addText(t=>{relationText=t;t.onChange(v=>relation=v);}).addButton(b=>b.setButtonText('Find note').onClick(()=>{
+        new RelationPicker(this.app,this.app.vault.getMarkdownFiles(),file=>{relation=file.path;relationText.setValue(relation);},'Find a note or objective…').open();
+      }));
+    const selectedProgram=element(this.contentEl,'span','No program linked','fjg-cr-status');
+    const programTools=element(this.contentEl,'div',undefined,'fjg-cr-actions');
+    button(programTools,'Link program',()=> {
+      const files=this.app.vault.getMarkdownFiles().filter(file=>file.path.startsWith('02 Programs/'));
+      new RelationPicker(this.app,files,file=>{program=file.path;selectedProgram.textContent=shortPath(program);},'Find a program note…').open();
+    });
+    button(programTools,'Clear program',()=>{program='';selectedProgram.textContent='No program linked';});
+    new Setting(this.contentEl).setName('Review date (optional)').setDesc('Resurfaces in Today & Related; not an action deadline.').addText(t => {
+      if(t.inputEl){t.inputEl.type='date';t.inputEl.setAttribute('aria-label','Capture review date');}
+      t.onChange(v => review = v);
+    });
+    const extras=element(this.contentEl,'details');
+    element(extras,'summary','More fields');
+    new Setting(extras).setName('Status (optional)').setDesc('A note field only, not an Objective Manager status.').addText(t => t.onChange(v => status = v));
+    new Setting(extras).setName('Entry date (optional)').setDesc('Add YYYY-MM-DD or leave blank for dated daily notes. Change an existing date with Edit field.').addText(t => t.onChange(v => date = v));
+    new Setting(extras).setName('Pin in Journal').setDesc('For new journal entries. Existing pin values can be changed from the feed.').addToggle(t => t.setValue(false).onChange(v => {pinned = v;pinEdited=true;}));
     if (!core.inScope(this.path, this.plugin.settings)) new Setting(this.contentEl).setName('Include this exact note in the index').setDesc('Explicit consent is required to capture outside the current scope.').addToggle(t => t.setValue(false).onChange(v => optIn = v));
     button(this.contentEl, 'Save capture', () => {
       if (this.done) return;
@@ -52,7 +93,7 @@ class CaptureModal extends Modal {
           if(date && fields.date && fields.date!==date)throw new Error('The bullet already has an entry date. Change it with Edit field.');
           if(pinEdited && fields.pinned && fields.pinned.toLowerCase()!==String(pinned))throw new Error('The bullet already has a pin value. Use Pin or Unpin in the Journal feed.');
         }
-        const edit = core.captureEdit({text: this.snapshot, line: this.cursor.line, mode, content, tag: tag.trim(), relation, fields: {status, review, date, pinned: tag.trim().toLowerCase()==='journal' ? String(pinned) : ''}, allowedLines, newId: `fjg-${globalThis.crypto.randomUUID()}`});
+        const edit = core.captureEdit({text: this.snapshot, line: this.cursor.line, mode, content, tag: tag.trim().toLowerCase(), relation, extraRelations:program?[program]:[], fields: {status, review, date, pinned: tag.trim().toLowerCase()==='journal' ? String(pinned) : ''}, allowedLines, newId: `fjg-${globalThis.crypto.randomUUID()}`});
         // No asynchronous gap between the source check and the editor transaction.
         if (edit.changed) {
           const end = {line: this.cursor.line, ch: this.editor.getLine(this.cursor.line).length};
@@ -62,7 +103,14 @@ class CaptureModal extends Modal {
         if (outside) this.plugin.settings.notes.push(this.path);
         this.done = true;
         if (outside) this.plugin.persist();
-        this.plugin.scheduleRefresh(); this.close(); new Notice(edit.changed ? 'Capture saved.' : 'Already classified; no duplicate saved.');
+        this.close();
+        const refresh = () => this.plugin.scheduleRefresh();
+        if(edit.changed && typeof this.view.save==='function'){
+          // The source editor has a native deferred save. Flush it after the
+          // explicit Save capture so immediate searches don't read old bytes.
+          void this.view.save(false).then(refresh,()=>{refresh();new Notice('Capture is in the editor; check that Obsidian saved the note.');});
+        }else refresh();
+        new Notice(edit.changed ? 'Capture saved.' : 'Already classified; no duplicate saved.');
       } catch (error) { new Notice(error.message); }
     });
   }
@@ -127,9 +175,10 @@ class CaptureView extends ItemView {
     root.replaceChildren(); root.classList.add('fjg-cr');
     element(root, 'h2', 'Capture & Relate');
     const tabs = element(root,'nav',undefined,'fjg-cr-tabs');
-    for(const [id,label] of [['captures','Tags'],['journal','Journal'],['connections','Connections']]){
+    for(const [id,label] of [['captures','Tags'],['today','Today & Related'],['journal','Journal'],['connections','Connections']]){
       const b = button(tabs,label,()=>{this.mode=id;if(id==='captures')this.backToTags();else this.render();});b.setAttribute('aria-pressed',String(this.mode===id));
     }
+    if(this.mode==='today'){this.renderToday(root);return;}
     if(this.mode==='connections'){this.renderConnections(root);return;}
     if(this.mode==='journal'){this.renderJournal(root);return;}
     if(!this.filters.tag && !this.filters.relation && !this.showAll){
@@ -141,7 +190,7 @@ class CaptureView extends ItemView {
     }
     const top = element(root,'div',undefined,'fjg-cr-tagbar');
     button(top,'‹ Tags',()=>this.backToTags()).setAttribute('aria-label','Back to tags');
-    element(top,'h3',this.filters.tag ? prettyTag(this.filters.tag) : this.filters.relation ? 'Linked captures' : 'All captures');
+    element(top,'h3',this.filters.tag ? prettyTag(this.filters.tag) : this.filters.reviewBy ? 'Review today' : this.filters.relation ? 'Linked captures' : 'All captures');
     button(root, this.toolbarHidden ? 'Show filters' : 'Hide filters', () => {this.toolbarHidden = !this.toolbarHidden; this.render();});
     if (!this.toolbarHidden) {
       const controls = element(root, 'div', undefined, 'fjg-cr-controls');
@@ -151,6 +200,7 @@ class CaptureView extends ItemView {
       select('Kind', [['', 'All kinds'], ...this.plugin.tagStats().map(({tag}) => [tag, prettyTag(tag)])], this.filters.tag, v => {this.filters.tag = v; this.render();});
       select('Folder', [['', 'All scoped folders'], ...[...new Set(this.plugin.rows.map(r => (r.path.includes('/') ? r.path.slice(0, r.path.lastIndexOf('/')) : '')))].sort().map(x => [x, x || '(vault root)'])], this.filters.folder, v => {this.filters.folder = v; this.renderResults();});
       const relations = [...new Set(this.plugin.rows.flatMap(r => r.relations.filter(x => x.resolved).flatMap(x => [x.resolved, ...(x.anchor ? [`${x.resolved}#${x.anchor}`] : [])])))].sort();
+      select('Program', [['', 'All programs'], ...relations.filter(path=>path.startsWith('02 Programs/')&&!path.includes('#')).map(path=>[path,shortPath(path)])], this.filters.program||'', v=>{this.filters.program=v;this.renderResults();});
       select('Relationship', [['', 'All relationships'], ...relations.map(x => [x, x])], this.filters.relation, v => {this.filters.relation = v; this.renderResults();});
       const fieldNames = [...new Set(this.plugin.rows.flatMap(r => Object.keys(r.fields)))].sort();
       select('Field', [['', 'Any field'], ...fieldNames.map(x => [x,x])], this.filters.field, v => {this.filters.field=v; this.filters.fieldValue=''; this.render();});
@@ -159,6 +209,7 @@ class CaptureView extends ItemView {
         value.addEventListener('input',()=>{this.filters.fieldValue=value.value;this.renderResults();});
       }
       select('Layout', [['list', 'List'], ['table', 'Table']], this.layout, v => {this.layout = v; this.renderResults();});
+      button(controls,'Save view',()=>new SavedViewModal(this.plugin,this.filters).open());
       button(controls, 'Clear filters', () => {this.filters = freshFilters(); this.render();});
       button(controls, 'Refresh', () => this.plugin.scheduleRefresh());
     }
@@ -172,6 +223,14 @@ class CaptureView extends ItemView {
     (this.tagButtons?.get(this.lastTag) || this.tagInput)?.focus?.({preventScroll:true});
   }
   renderTagBrowser(root){
+    if(this.plugin.settings.views?.length){
+      element(root,'h4','Saved views','fjg-cr-section-title');
+      const row=element(root,'div',undefined,'fjg-cr-actions');
+      for(const [i,view] of this.plugin.settings.views.entries()){
+        button(row,view.name,()=>{this.filters={...freshFilters(),...view.filters};this.showAll=true;this.toolbarHidden=true;this.render();});
+        button(row,'⋯',()=>new SavedViewModal(this.plugin,view.filters,view,i).open()).setAttribute('aria-label','Manage '+view.name);
+      }
+    }
     const bar=element(root,'div',undefined,'fjg-cr-tagbar');
     element(bar,'h3','Browse tags');
     button(bar,'All captures',()=>{this.browserScroll=root.scrollTop||0;this.showAll=true;this.render();root.scrollTop=0;});
@@ -191,6 +250,9 @@ class CaptureView extends ItemView {
       }
     };
     input.addEventListener('input',update); update();
+  }
+  renderToday(root) {
+    this.plugin.renderTodayContent(element(root,'div'),this.context?.path||'',this.leaf);
   }
   renderScope(parent){
     const scope=element(parent,'details',undefined,'fjg-cr-scope');
@@ -279,7 +341,7 @@ class CaptureView extends ItemView {
     const root = this.results; if (!root) return; root.replaceChildren();
     const tag=this.filters.tag;
     const rows=core.filterRows(this.plugin.rows,this.filters);
-    const tagNotes=tag&&!this.filters.relation&&!this.filters.field ? this.plugin.noteMatches(tag,this.filters) : [];
+    const tagNotes=tag&&!this.filters.relation&&!this.filters.field&&!this.filters.reviewBy&&!this.filters.program ? this.plugin.noteMatches(tag,this.filters) : [];
     const status=element(root,'p',`${rows.length} ${rows.length===1?'capture':'captures'}${tag ? ` · ${tagNotes.length} tagged ${tagNotes.length===1?'note':'notes'}` : ''}`,'fjg-cr-status');
     status.setAttribute('role','status'); this.renderScope(root);
     if(!rows.length&&!tagNotes.length)element(root,'p',this.plugin.scopeCount===0?'No notes are in scope. Add an exact folder or note in plugin settings.':'No matching captures or tagged notes. Try another tag or reset filters.','fjg-cr-status');
@@ -332,7 +394,7 @@ class CaptureView extends ItemView {
   }
   renderCapture(parent,row){
     const item=element(parent,'div',undefined,'fjg-cr-compact-result');
-    const title=button(item,this.label(row).replace(/^\s*(?:[-+*]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/,'').trim() || 'Open capture',()=>this.openSource(row));
+    const title=button(item,captureTitle(row).replace(/^\s*(?:[-+*]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/,'').trim() || 'Open capture',()=>this.openSource(row));
     title.className='fjg-cr-result-title';title.title=row.uniqueId?'Open original bullet':'Open source note';
     const more=element(item,'details',undefined,'fjg-cr-more');
     const summary=element(more,'summary','⋯');summary.setAttribute('aria-label','More capture actions');summary.title='More capture actions';
@@ -344,10 +406,45 @@ class CaptureView extends ItemView {
     button(actions,row.uniqueId?'Context':'Note context',()=>this.setContext(row));
     for(const {path,anchor} of this.plugin.tagLinks([row]))button(actions,'Open '+shortPath(path),()=>this.plugin.openDocument(path,anchor,this.leaf,this.contentEl.clientWidth)).title=path;
     if(row.uniqueId){
+      const bridge=objectivePlugin(this.plugin.app);
+      if(typeof bridge?.createActionFromCaptureV1==='function'){
+        for(const path of new Set(row.relations.map(link=>link.resolved).filter(Boolean))){
+          const file=this.plugin.app.vault.getAbstractFileByPath(path);
+          if(!file||!bridge.resolveVoiceObjective?.(file))continue;
+          const descriptor=this.plugin.actionSource(row,path);
+          if(!descriptor)continue;
+          button(actions,'Create action from capture: '+shortPath(path),()=>{
+            void Promise.resolve().then(()=>bridge.createActionFromCaptureV1(path,descriptor)).catch(e=>new Notice(e.message));
+          });
+        }
+      }
       button(actions,'Create linked note',()=>new LinkedNoteModal(this.plugin,row).open());
       button(actions,'Copy native embed',async()=>{try{await navigator.clipboard.writeText(`![[${row.path}#^${row.id}]]`);new Notice('Native block embed copied.');}catch{new Notice('Clipboard unavailable.');}});
     }
   }
+}
+class SavedViewModal extends Modal {
+  constructor(plugin,filters,view=null,index=-1){super(plugin.app);this.plugin=plugin;this.filters={...filters};this.view=view;this.index=index;}
+  onOpen(){
+    element(this.contentEl,'h2',this.view?'Manage saved view':'Save capture view');
+    let name=this.view?.name||'';
+    new Setting(this.contentEl).setName('View name').addText(t=>t.setValue(name).onChange(v=>name=v));
+    button(this.contentEl,'Save view',()=>{
+      name=name.trim();
+      if(!name||name.length>60){new Notice('Enter a view name (up to 60 characters).');return;}
+      const views=[...this.plugin.settings.views];
+      if(views.some((view,i)=>i!==this.index&&view.name.toLowerCase()===name.toLowerCase())){new Notice('A view already has that name.');return;}
+      if(this.index<0 && views.length>=20){new Notice('Remove a saved view before adding another.');return;}
+      const view={name,filters:{...this.filters}};
+      if(this.index<0)views.push(view);else if(views[this.index]===this.view)views[this.index]=view;else return;
+      this.save(views);
+    });
+    if(this.view)button(this.contentEl,'Remove saved view',()=>{
+      if(this.plugin.settings.views[this.index]===this.view)this.save(this.plugin.settings.views.filter((_,i)=>i!==this.index));
+    });
+  }
+  save(views){this.plugin.settings.views=views;void this.plugin.persist();this.plugin.renderViews();this.close();}
+  onClose(){this.contentEl.replaceChildren();}
 }
 class ScopeSettings extends PluginSettingTab {
   constructor(app, plugin) { super(app, plugin); this.plugin = plugin; }
@@ -370,10 +467,16 @@ class CaptureRelatePlugin extends Plugin {
   async onload() {
     const saved = await this.loadData(); this.settings = defaults();
     if (saved && typeof saved === 'object') {for (const key of ['folders', 'notes']) if (Array.isArray(saved[key])) this.settings[key] = saved[key].filter(x => typeof x === 'string').map(core.normalizePath).filter(Boolean); this.settings.hideToolbar = !!saved.hideToolbar;}
+    if(Array.isArray(saved?.views))this.settings.views=saved.views.slice(0,20).filter(v=>typeof v?.name==='string'&&v.name.trim()&&v.name.length<=60)
+      .map(v=>({name:v.name,filters:Object.fromEntries(Object.entries(v.filters||{}).filter(([k,val])=>['tag','text','folder','relation','field','fieldValue','program','reviewBy'].includes(k)&&typeof val==='string'))}));
+    this.todayMounts=new Set();
     this.rows = []; this.noteTags = []; this.scopeCount = null; this.status = 'Refreshing'; this.epoch = 0; this.disposed = false; this.timer = null; this.saves = Promise.resolve();
     this.registerView(VIEW, leaf => new CaptureView(leaf, this));
     this.addSettingTab(new ScopeSettings(this.app, this));
-    this.addCommand({id: 'open-view', name: 'Open scoped capture view', callback: () => this.openTag('')});
+    this.addCommand({id: 'open-view', name: 'Browse capture tags', callback: () => this.openTag('')});
+    this.addCommand({id:'search-captures',name:'Search captures from anywhere',callback:()=>this.openQuickSearch()});
+    this.addCommand({id:'today-related',name:'Open Today & Related',callback:()=>this.openToday()});
+    this.addRibbonIcon?.('list-filter','Search captures',()=>this.openQuickSearch());
     this.addCommand({id: 'capture-bullet', name: 'Capture or classify current bullet', editorCallback: (editor, view) => {const live=this.app.workspace.getActiveViewOfType(MarkdownView); if(live?.file && live.editor===editor && live.file.path===view?.file?.path) new CaptureModal(this, live, editor).open();}});
     this.addCommand({id:'capture-journal',name:'Capture current bullet as journal',editorCallback:(editor,view)=>{const live=this.app.workspace.getActiveViewOfType(MarkdownView);if(live?.file && live.editor===editor && live.file.path===view?.file?.path)new CaptureModal(this,live,editor,'journal').open();}});
     this.addCommand({id:'open-journal',name:'Open Journal feed',callback:()=>this.openView('journal')});
@@ -411,7 +514,7 @@ class CaptureRelatePlugin extends Plugin {
     });
     this.scheduleRefresh();
   }
-  persist() {const data = {folders: [...this.settings.folders], notes: [...this.settings.notes], hideToolbar: this.settings.hideToolbar}; this.saves = this.saves.then(() => this.saveData(data)).catch(() => {new Notice('Settings could not be saved; this session still uses the selected scope.');}); return this.saves;}
+  persist() {const data = {folders: [...this.settings.folders], notes: [...this.settings.notes], hideToolbar: this.settings.hideToolbar,...(this.settings.views.length?{views:this.settings.views}: {})}; this.saves = this.saves.then(() => this.saveData(data)).catch(() => {new Notice('Settings could not be saved; this session still uses the selected scope.');}); return this.saves;}
   scheduleRefresh() {if (this.disposed) return; this.epoch++; clearTimeout(this.timer); this.timer = setTimeout(() => {this.timer = null; void this.refresh();}, 80);}
   async refresh() {
     const epoch = ++this.epoch, scope = {folders: [...this.settings.folders], notes: [...this.settings.notes]}, result = [], noteTags = []; let failed = 0;
@@ -443,7 +546,7 @@ class CaptureRelatePlugin extends Plugin {
         result.push(...rows);
       } catch {failed++;}
     }
-    if (!this.disposed && epoch === this.epoch) {this.rows = result; this.noteTags=noteTags; this.scopeCount=files.length; this.status = `${files.length} scoped notes${failed ? `; ${failed} unreadable` : ''}`; this.renderViews();}
+    if (!this.disposed && epoch === this.epoch) {this.rows = result; this.noteTags=noteTags; this.scopeCount=files.length; this.status = `${files.length} scoped notes${failed ? `; ${failed} unreadable` : ''}`; this.renderViews(); for(const mount of this.todayMounts)mount();}
   }
   tagStats(){
     const tally=new Map();
@@ -501,7 +604,7 @@ class CaptureRelatePlugin extends Plugin {
   async openView(mode, context) {
     const leaf=await this.findView();
     leaf.view.mode=mode;
-    if(context)leaf.view.context=context;
+    leaf.view.context=context||null;
     leaf.view.render();
     await this.app.workspace.revealLeaf(leaf);
   }
@@ -510,6 +613,68 @@ class CaptureRelatePlugin extends Plugin {
     leaf.view.mode='captures';
     leaf.view.filters={...freshFilters(),tag,relation};leaf.view.showAll=false;leaf.view.context=null;leaf.view.render();leaf.view.contentEl.scrollTop=0;
     await this.app.workspace.revealLeaf(leaf);
+  }
+  async openQuickSearch() {
+    const leaf=await this.findView();
+    const view=leaf.view;if(view.getViewType?.()!==VIEW)return;view.mode='captures';view.filters=freshFilters();view.showAll=true;view.context=null;view.toolbarHidden=false;
+    view.render();await this.app.workspace.revealLeaf(leaf);
+    view.contentEl.querySelector?.('[aria-label="Filter text"]')?.focus();
+  }
+  openToday(){
+    const file=this.app.workspace.getActiveFile?.();
+    return this.openView('today',file?{path:file.path}:null);
+  }
+  mountTodayRelatedV1(root, path, leaf) {
+    const mount=()=> {
+      if(this.disposed){root.replaceChildren();element(root,'p','Enable Capture & Relate to show this overview.','fjg-cr-status');return;}
+      this.renderTodayContent(root,path,leaf);
+    };
+    this.todayMounts.add(mount);mount();
+    return ()=>{this.todayMounts.delete(mount);root.replaceChildren();};
+  }
+  renderTodayContent(root,path,leaf) {
+    root.replaceChildren();root.classList.add('fjg-cr-today');
+    element(root,'h3','Today & Related');
+    const controls=element(root,'div',undefined,'fjg-cr-actions');
+    button(controls,'Search captures',()=>this.openQuickSearch());
+    button(controls,'Browse tags',()=>this.openTag(''));
+    const day=core.localDay();
+    const {review,related}=core.todayRows(this.rows,day,path);
+    const renderList=(label,rows,empty,onAll)=>{
+      const group=element(root,'section',undefined,'fjg-cr-today-group');
+      element(group,'h4',label);
+      if(this.scopeCount===null){element(group,'p','Loading scoped captures…','fjg-cr-status');return;}
+      if(!rows.length){element(group,'p',empty,'fjg-cr-status');return;}
+      const list=element(group,'ul');
+      for(const row of rows.slice(0,5)){
+        const item=element(list,'li');
+        const title=button(item,captureTitle(row)||'Open capture',()=>this.navigate(row,leaf,root.clientWidth));
+        title.className='fjg-cr-today-result';title.title=row.uniqueId?'Open original bullet':'Open source note';
+        element(item,'small',shortPath(row.path)+(row.fields.review&&label==='Review today'?' · '+row.fields.review:''));
+      }
+      if(rows.length>5)button(group,`View all ${rows.length}`,onAll);
+    };
+    renderList('Review today',review,'No captures scheduled for review today or earlier.',async()=>{
+      const result=await this.findView();result.view.mode='captures';result.view.context=null;result.view.showAll=true;
+      result.view.filters={...freshFilters(),reviewBy:'today'};result.view.render();
+      await this.app.workspace.revealLeaf(result);
+    });
+    renderList(path?'Related to '+shortPath(path):'Related',related,path?'No scoped captures link to this note.':'Open Today & Related from a note to see its linked captures.',()=>this.openTag('',path));
+  }
+  actionSource(row, objectivePath) {
+    if(!row.uniqueId || !row.id || /[\[\]|#\r\n]/.test(row.path))return null;
+    const path=row.path,id=row.id, title=captureTitle(row,true).replace(/^\[[ xX]\]\s*/,'').slice(0,150).trim();
+    if(!title)return null;
+    return {sourcePath:path,blockId:id,title,validate:async()=>{
+      const file=this.app.vault.getAbstractFileByPath(path);
+      const valid=()=>!this.disposed&&file&&file.path===path&&this.app.vault.getAbstractFileByPath(path)===file&&core.inScope(path,this.settings);
+      if(!valid())return false;
+      const editors=this.sourceEditors(file);
+      if(editors.length>1)return false;
+      const text=editors.length===1?editors[0].getValue():await this.app.vault.cachedRead(file);
+      const current=core.findOriginal(text,path,id);
+      return !!(valid()&&current&&captureTitle(current,true).replace(/^\[[ xX]\]\s*/,'').slice(0,150).trim()===title&&current.relations.some(link=>link.target&&this.app.metadataCache.getFirstLinkpathDest(link.target,path)?.path===objectivePath));
+    }};
   }
   objectiveCapturesV1(objectivePath) {
     const path=core.normalizePath(objectivePath);
@@ -520,7 +685,8 @@ class CaptureRelatePlugin extends Plugin {
       this.app.vault.getAbstractFileByPath(row.path) && hasLink(row));
     return {total:matches.length,entries:matches.slice(0,40).map(row=>({
       sourcePath:row.path,line:row.line+1,anchored:row.uniqueId,
-      preview:row.text.replace(/\s+\^[A-Za-z0-9-]+\s*$/,'').slice(0,280),
+      preview:captureTitle(row).slice(0,280),
+      actionSource:this.actionSource(row,path),
       open:async()=>{
         const file=this.app.vault.getAbstractFileByPath(row.path);
         const valid=()=>!this.disposed && file && file.path===row.path && this.app.vault.getAbstractFileByPath(path)===objective &&
@@ -625,6 +791,6 @@ class CaptureRelatePlugin extends Plugin {
       return true;
     } catch {new Notice('Could not open the source note.');return false;}
   }
-  onunload() {this.disposed = true; this.epoch++; clearTimeout(this.timer); this.rows = []; this.noteTags=[]; this.app.workspace.detachLeavesOfType(VIEW);}
+  onunload() {this.disposed = true; this.epoch++; clearTimeout(this.timer); this.rows = []; this.noteTags=[]; this.scopeCount=0; for(const mount of this.todayMounts)mount(); this.todayMounts.clear(); this.app.workspace.detachLeavesOfType(VIEW);}
 }
 module.exports = CaptureRelatePlugin;

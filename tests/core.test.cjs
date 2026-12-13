@@ -138,3 +138,23 @@ test('date and pin writeback only accept values understood by the Journal', () =
   assert.throws(()=>c.fieldPatch(s,'a','date','2026-12-11','2026-02-29'),/valid entry date/);
   assert.equal(c.fieldPatch(s,'a','pinned','false','true').text,s.replace('false','true'));
 });
+
+test('Review today uses valid review dates, never entry dates or action deadlines', () => {
+  const core = require('../core.cjs');
+  const rows = [
+    {path:'First.md', text:'overdue', tags:['decision'], fields:{review:'2026-12-11'}, relations:[]},
+    {path:'Second.md',text:'today',tags:['question'],fields:{review:'2026-12-12'},relations:[{resolved:'02 Programs/Demo.md'}]},
+    {path:'Third.md',text:'not due',tags:['decision'],fields:{review:'2026-12-13'},relations:[]},
+    {path:'Fourth.md',text:'date but not review',tags:['reference'],fields:{date:'2026-12-12',due:'2026-12-11'},relations:[]},
+    {path:'Fifth.md',text:'invalid',tags:['reference'],fields:{review:'2026-02-30'},relations:[]}
+  ];
+  assert.deepEqual(core.todayRows(rows,'2026-12-12','02 Programs/Demo.md'),{review:rows.slice(0,2),related:[rows[1]]});
+  assert.deepEqual(core.filterRows(rows,{program:'02 Programs/Demo.md',tag:'question'}),[rows[1]]);
+  assert.equal(core.localDay(new Date(2026,11,12,23,58)), '2026-12-12');
+});
+
+test('one capture can link a program and objective without copying text or duplicate relations', () => {
+  const core = require('../core.cjs');
+  const result = core.captureEdit({text:'Before\n- Pilot the form\nAfter',line:1,tag:'decision',relation:'Objective.md',extraRelations:['02 Programs/Program.md','Objective.md'],fields:{review:'2026-12-13'},newId:'original'});
+  assert.equal(result.text,'Before\n- Pilot the form #kind/decision [[Objective.md]] [[02 Programs/Program.md]] [review:: 2026-12-13] ^original\nAfter');
+});

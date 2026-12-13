@@ -46,3 +46,10 @@ node --test
 ```
 
 No package installs are required. `main.js` is deterministic and only imports Obsidian at runtime.
+
+### Capture and find ideas from any note
+
+- Use **Capture or classify current bullet** from the command palette. Pick Decision, Question, Reference or Journal (or type your own kind). You can link a program and a separate note or objective. Outside your index, opt in to include just that note; search does not index the whole vault.
+- Use **Search captures from anywhere** or the ribbon button to search indexed bullets. **Browse capture tags** keeps captured bullets, tagged notes and linked documents separate. Under **Show filters**, add a program or relationship filter and **Save view** to recall it.
+- **Open Today & Related** shows dated captures due for review through the current local day and captures linking to the note you opened it from. Review dates belong to captures, not tasks. Vault Control Center Home can display the same overview without maintaining its own index.
+- On a capture with an exact link to an Objective Manager objective, use **Create action from capture** to open a draft. An action is only added after you choose **Save action**. Its notes link back to the original bullet. This requires Objective Manager 0.30.59 or newer; the two plugins work independently.

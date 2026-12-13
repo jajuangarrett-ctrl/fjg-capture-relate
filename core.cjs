@@ -104,10 +104,22 @@ function parseNote(text, path, allowedLines = null) {
   });
   return rows;
 }
-function filterRows(rows, {tag = '', text = '', folder = '', relation = '', field = '', fieldValue = ''} = {}) {
+function filterRows(rows, {tag = '', text = '', folder = '', relation = '', field = '', fieldValue = '', reviewBy = '', program = ''} = {}) {
   return rows.filter(r => (!tag || r.tags.includes(tag)) && (!text || r.text.toLowerCase().includes(text.toLowerCase())) &&
+    (!reviewBy || (validDate(r.fields?.review) && r.fields.review <= (reviewBy === 'today' ? localDay() : reviewBy))) &&
+    (!program || r.relations.some(x => x.resolved === program)) &&
     (!field || (!!r.fields?.[field] && (!fieldValue || r.fields[field].toLowerCase().includes(fieldValue.trim().toLowerCase())))) &&
     (!folder || (r.path.includes('/') ? r.path.slice(0, r.path.lastIndexOf('/')) : '') === folder) && (!relation || r.relations.some(x => x.resolved && (x.resolved === relation || `${x.resolved}#${x.anchor}` === relation))));
+}
+
+function localDay(d = new Date()) {
+  const pad = n => String(n).padStart(2,'0');
+  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+}
+function todayRows(rows, day, relation = '') {
+  const review = filterRows(rows,{reviewBy:day}).sort((a,b)=>a.fields.review.localeCompare(b.fields.review));
+  const related = relation ? filterRows(rows,{relation}) : [];
+  return {review,related};
 }
 
 function validDate(value) {
@@ -158,11 +170,11 @@ function contextRows(rows, target) {
   return {outgoing: source.flatMap(row => row.relations.filter(rel => rel.resolved).map(rel=>({row,rel}))), incoming};
 }
 
-function captureEdit({text, line, mode = 'current', content = '', tag, relation = '', fields = {}, newId, allowedLines = null}) {
+function captureEdit({text, line, mode = 'current', content = '', tag, relation = '', extraRelations = [], fields = {}, newId, allowedLines = null}) {
   if (!/^[A-Za-z0-9_-]+$/.test(tag)) throw new Error('Use a kind containing letters, numbers, underscores or hyphens.');
   if (!Number.isInteger(line) || line < 0 || line >= text.split('\n').length) throw new Error('Invalid capture position.');
   if (!['current', 'new'].includes(mode)) throw new Error('Invalid capture mode.');
-  if (/[\n\r\[\]|]/.test(relation)) throw new Error('Use a note or note#anchor relation without brackets or an alias.');
+  if ([relation,...extraRelations].some(link => /[\n\r\[\]|]/.test(link))) throw new Error('Use a note or note#anchor relation without brackets or an alias.');
   const eol = text.includes('\r\n') ? '\r\n' : '\n';
   const lines = text.split(/\r?\n/), raw = lines[line];
   if (mode === 'current' && (!validLine(raw,line,allowedLines) || !bulletPattern.test(visibleLines(text)[line]))) throw new Error('Choose a visible Markdown bullet or capture a new line.');
@@ -181,8 +193,10 @@ function captureEdit({text, line, mode = 'current', content = '', tag, relation 
   if (!/^[A-Za-z0-9-]+$/.test(id || '') || (!existing && allIds.includes(id))) throw new Error('Block ID collision; retry capture.');
   value = value.replace(/\s\^[A-Za-z0-9-]+\s*$/, '').trimEnd();
   if (!tagsFrom(value).includes(tag)) value += ` #kind/${tag}`;
-  const link = relation.trim();
-  if (link && !relationsFrom(value).some(r => r.link === link)) value += ` [[${link}]]`;
+  for (const rawLink of [relation,...extraRelations]) {
+    const link=rawLink.trim();
+    if (link && !relationsFrom(value).some(r => r.link === link)) value += ` [[${link}]]`;
+  }
   for (const [key, entry] of Object.entries(fields)) {
     const v=String(entry ?? '').trim(); if(!v) continue;
     if(!/^[A-Za-z][A-Za-z0-9 _-]{0,29}$/.test(key) || !safeFieldValue(v)) throw new Error('Use a short plain-text field value without brackets.');
@@ -227,4 +241,4 @@ function fieldPatch(text, anchor, field, expected, next) {
   return {changed:true,line,from,to,value:next,text:text.slice(0,start+from)+next+text.slice(start+to)};
 }
 
-module.exports = {validDate, journalDate, journalRows, journalHistory, isJournal, isPinned, connectionTargets, contextRows, fieldPatch, findOriginal, DEFAULT_FOLDER, normalizePath, inScope, visibleLines, tagsFrom, relationsFrom, fieldsFrom, parseNote, filterRows, captureEdit};
+module.exports = {localDay, todayRows, validDate, journalDate, journalRows, journalHistory, isJournal, isPinned, connectionTargets, contextRows, fieldPatch, findOriginal, DEFAULT_FOLDER, normalizePath, inScope, visibleLines, tagsFrom, relationsFrom, fieldsFrom, parseNote, filterRows, captureEdit};
