@@ -1,4 +1,4 @@
-const {Plugin, ItemView, Modal, Setting, PluginSettingTab, MarkdownView, Notice, FuzzySuggestModal} = require('obsidian');
+const {Plugin, ItemView, Modal, Setting, PluginSettingTab, MarkdownView, Notice, FuzzySuggestModal, EditorSuggest, editorInfoField, MarkdownRenderer, Component} = require('obsidian');
 const VIEW = 'fjg-capture-relate-view';
 const defaults = () => ({folders: [core.DEFAULT_FOLDER], notes: [], hideToolbar: false, views: []});
 function listLines(cache, file) {
@@ -16,8 +16,9 @@ function propertyTags(cache) {
 const freshFilters = () => ({tag: '', text: '', folder: '', relation: '', field: '', fieldValue: ''});
 function element(parent, tag, text, cls) { const e = (parent.ownerDocument || document).createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; parent.appendChild(e); return e; }
 function button(parent, text, action) { const b = element(parent, 'button', text); b.type = 'button'; b.setAttribute('data-ignore-swipe','true'); b.addEventListener('click', action); return b; }
-const standardKinds = [['decision','Decision'],['question','Question'],['reference','Reference'],['journal','Journal']];
+const standardKinds = [['action','Action'],['decision','Decision'],['question','Question'],['reference','Reference'],['journal','Journal']];
 const kindHint = {
+  action:'Link an objective and save the canonical action from the inline card.',
   decision:'Capture what was decided. Link the program or objective it affects.',
   question:'Capture what needs an answer. Add a review date if you want it to resurface.',
   reference:'Capture why this is worth keeping, and link the related note.',
@@ -167,7 +168,9 @@ class CaptureView extends ItemView {
   getDisplayText() { return 'Capture & Relate'; }
   getIcon() { return 'list-filter'; }
   async onOpen() { this.render(); }
+  async onClose(){this.objectDispose?.();this.objectDispose=null;}
   render() {
+    this.objectDispose?.();this.objectDispose=null;
     const root = this.contentEl, previousScroll = root.scrollTop || 0;
     const carrySearch = root.ownerDocument?.activeElement === this.tagInput && !!this.tagInput;
     const caret = carrySearch ? this.tagInput.selectionStart : null;
@@ -175,8 +178,16 @@ class CaptureView extends ItemView {
     root.replaceChildren(); root.classList.add('fjg-cr');
     element(root, 'h2', 'Capture & Relate');
     const tabs = element(root,'nav',undefined,'fjg-cr-tabs');
-    for(const [id,label] of [['captures','Tags'],['today','Today & Related'],['journal','Journal'],['connections','Connections']]){
+    for(const [id,label] of [['captures','Tags'],['today','Today & Related'],['journal','Journal'],['connections','Connections'],['object','Object'],['planner','Plan']]){
       const b = button(tabs,label,()=>{this.mode=id;if(id==='captures')this.backToTags();else this.render();});b.setAttribute('aria-pressed',String(this.mode===id));
+    }
+    if(this.mode==='planner'){const bridge=objectivePlugin(this.plugin.app);element(root,'p','Plan the actual Objective Manager actions without changing deadlines.');button(root,'Open weekly plan',()=>bridge?.openWeeklyPlannerV1?bridge.openWeeklyPlannerV1():new Notice('Update Objective Manager.'));return;}
+    if(this.mode==='object'){
+      const path=this.context?.path;
+      if(path){const host=element(root,'div');this.objectDispose=this.plugin.mountObjectTabsV1(host,path,this.leaf);return;}
+      element(root,'p','Find a person, program, objective or note to view its connections.');
+      relationshipInput(this.plugin,root,path=>{this.context={path};this.render();},'Search for a connected object');
+      return;
     }
     if(this.mode==='today'){this.renderToday(root);return;}
     if(this.mode==='connections'){this.renderConnections(root);return;}
@@ -287,6 +298,7 @@ class CaptureView extends ItemView {
       const actions=element(card,'div',undefined,'fjg-cr-actions');
       this.sourceButton(actions,row);
       button(actions,row.uniqueId?'Context':'Note context',()=>this.setContext(row));
+    if(row.uniqueId){const card=element(actions,'details',undefined,'fjg-cr-inline-details');element(card,'summary','Expand capture card');const host=element(card,'div');card.addEventListener('toggle',()=>{if(card.open)renderInlineExisting(this.plugin,host,row,{leaf:this.leaf});});}
       if(row.uniqueId)button(actions,'Create linked note',()=>new LinkedNoteModal(this.plugin,row).open());
       if(row.uniqueId && row.editableLine && /^(true|false)$/i.test(row.fields.pinned||'')){
         const pin=button(actions,core.isPinned(row)?'Unpin':'Pin',async()=>{
@@ -308,7 +320,7 @@ class CaptureView extends ItemView {
     if(!targets.length)element(main,'p','No resolved links in scoped captures yet.');
     for(const {path,mentions} of targets.slice(0,200)){
       const row=element(main,'div',undefined,'fjg-cr-row');
-      button(row,`${path} · ${mentions}`,()=>{this.context={path};this.render();});
+      button(row,`${path} · ${mentions}`,()=>{this.context={path};this.mode='object';this.render();});
     }
     if(targets.length>200)element(main,'p','Showing the first 200 linked notes.');
     if(this.context)this.renderContext(panels);
@@ -404,6 +416,7 @@ class CaptureView extends ItemView {
     if(row.uniqueId && row.editableLine && Object.keys(row.fields).length)button(actions,'Edit field',()=>new FieldEditModal(this.plugin,row).open());
     for(const tag of row.tags.filter(t=>t!==this.filters.tag))button(actions,'#kind/'+tag,()=>this.plugin.openTag(tag));
     button(actions,row.uniqueId?'Context':'Note context',()=>this.setContext(row));
+    if(row.uniqueId){const card=element(actions,'details',undefined,'fjg-cr-inline-details');element(card,'summary','Expand capture card');const host=element(card,'div');card.addEventListener('toggle',()=>{if(card.open)renderInlineExisting(this.plugin,host,row,{leaf:this.leaf});});}
     for(const {path,anchor} of this.plugin.tagLinks([row]))button(actions,'Open '+shortPath(path),()=>this.plugin.openDocument(path,anchor,this.leaf,this.contentEl.clientWidth)).title=path;
     if(row.uniqueId){
       const bridge=objectivePlugin(this.plugin.app);
@@ -469,9 +482,10 @@ class CaptureRelatePlugin extends Plugin {
     if (saved && typeof saved === 'object') {for (const key of ['folders', 'notes']) if (Array.isArray(saved[key])) this.settings[key] = saved[key].filter(x => typeof x === 'string').map(core.normalizePath).filter(Boolean); this.settings.hideToolbar = !!saved.hideToolbar;}
     if(Array.isArray(saved?.views))this.settings.views=saved.views.slice(0,20).filter(v=>typeof v?.name==='string'&&v.name.trim()&&v.name.length<=60)
       .map(v=>({name:v.name,filters:Object.fromEntries(Object.entries(v.filters||{}).filter(([k,val])=>['tag','text','folder','relation','field','fieldValue','program','reviewBy'].includes(k)&&typeof val==='string'))}));
-    this.todayMounts=new Set();
+    this.todayMounts=new Set(); this.objectMounts=new Set(); this.inlineOpen=new Set();
     this.rows = []; this.noteTags = []; this.scopeCount = null; this.status = 'Refreshing'; this.epoch = 0; this.disposed = false; this.timer = null; this.saves = Promise.resolve();
     this.registerView(VIEW, leaf => new CaptureView(leaf, this));
+    registerInlineEditor(this); registerMentionSuggest(this);
     this.addSettingTab(new ScopeSettings(this.app, this));
     this.addCommand({id: 'open-view', name: 'Browse capture tags', callback: () => this.openTag('')});
     this.addCommand({id:'search-captures',name:'Search captures from anywhere',callback:()=>this.openQuickSearch()});
@@ -481,6 +495,7 @@ class CaptureRelatePlugin extends Plugin {
     this.addCommand({id:'capture-journal',name:'Capture current bullet as journal',editorCallback:(editor,view)=>{const live=this.app.workspace.getActiveViewOfType(MarkdownView);if(live?.file && live.editor===editor && live.file.path===view?.file?.path)new CaptureModal(this,live,editor,'journal').open();}});
     this.addCommand({id:'open-journal',name:'Open Journal feed',callback:()=>this.openView('journal')});
     this.addCommand({id:'open-connections',name:'Open linked-note Connections',callback:()=>this.openView('connections')});
+    this.addCommand({id:'open-object',name:'Open connected object view',callback:()=>{const f=this.app.workspace.getActiveFile?.();return this.openView('object',f?{path:f.path}:null);}});
     this.addCommand({id:'context-this-note',name:'Show Capture & Relate context for this note',checkCallback:checking=>{const view=this.app.workspace.getActiveViewOfType(MarkdownView);if(!view?.file)return false;if(!checking)void this.openView('connections',{path:view.file.path});return true;}});
     this.addCommand({id:'related-to-this-note',name:'Show captures linking to this note',editorCallback:(_editor,view)=>{if(view?.file) void this.openTag('',view.file.path);}});
     for (const event of ['create', 'modify', 'delete']) this.registerEvent(this.app.vault.on(event, () => this.scheduleRefresh()));
@@ -511,6 +526,7 @@ class CaptureRelatePlugin extends Plugin {
         chip.setAttribute('data-fjg-source',sourcePath); chip.setAttribute('data-fjg-kind',tag);
         a.replaceWith(chip);
       }
+      if(typeof HTMLElement!=="undefined"&&el instanceof HTMLElement)decorateReadingCaptures(this,el,sourcePath);
     });
     this.scheduleRefresh();
   }
@@ -546,7 +562,7 @@ class CaptureRelatePlugin extends Plugin {
         result.push(...rows);
       } catch {failed++;}
     }
-    if (!this.disposed && epoch === this.epoch) {this.rows = result; this.noteTags=noteTags; this.scopeCount=files.length; this.status = `${files.length} scoped notes${failed ? `; ${failed} unreadable` : ''}`; this.renderViews(); for(const mount of this.todayMounts)mount();}
+    if (!this.disposed && epoch === this.epoch) {this.rows = result; this.noteTags=noteTags; this.scopeCount=files.length; this.status = `${files.length} scoped notes${failed ? `; ${failed} unreadable` : ''}`; this.renderViews(); for(const mount of this.todayMounts)mount();for(const mount of this.objectMounts)mount();}
   }
   tagStats(){
     const tally=new Map();
@@ -595,7 +611,7 @@ class CaptureRelatePlugin extends Plugin {
     await workspace.revealLeaf(leaf);
     return true;
   }
-  renderViews() {for (const leaf of this.app.workspace.getLeavesOfType(VIEW)) leaf.view.render();}
+  renderViews() {for (const leaf of this.app.workspace.getLeavesOfType(VIEW)) if(leaf.view.mode!=='object'||!leaf.view.objectDispose)leaf.view.render();}
   async findView() {
     let leaf=this.app.workspace.getLeavesOfType(VIEW)[0];
     if(!leaf){leaf=this.app.workspace.getLeaf('tab');await leaf.setViewState({type:VIEW,active:true});}
@@ -624,6 +640,8 @@ class CaptureRelatePlugin extends Plugin {
     const file=this.app.workspace.getActiveFile?.();
     return this.openView('today',file?{path:file.path}:null);
   }
+  mountReadingCardsV1(root,path,options={}) {decorateReadingCaptures(this,root,path,options);}
+  mountObjectTabsV1(root,path,leaf,options={}) {return objectPanel(this,root,path,{...options,leaf});}
   mountTodayRelatedV1(root, path, leaf) {
     const mount=()=> {
       if(this.disposed){root.replaceChildren();element(root,'p','Enable Capture & Relate to show this overview.','fjg-cr-status');return;}
@@ -638,6 +656,7 @@ class CaptureRelatePlugin extends Plugin {
     const controls=element(root,'div',undefined,'fjg-cr-actions');
     button(controls,'Search captures',()=>this.openQuickSearch());
     button(controls,'Browse tags',()=>this.openTag(''));
+    const planner=objectivePlugin(this.app);if(planner?.openWeeklyPlannerV1)button(controls,'Weekly plan',()=>planner.openWeeklyPlannerV1());
     const day=core.localDay();
     const {review,related}=core.todayRows(this.rows,day,path);
     const renderList=(label,rows,empty,onAll)=>{
@@ -738,6 +757,33 @@ class CaptureRelatePlugin extends Plugin {
     const kinds=current.tags.filter(tag=>/^[A-Za-z0-9_-]+$/.test(tag));
     return this.app.vault.create(dest,`---\ncapture_kinds: ${JSON.stringify(kinds)}\n---\n\nSource: ${link}\n\n`);
   }
+  async addInlineRelation(row,path){
+    if(!row.uniqueId||!row.id||!core.inScope(row.path,this.settings)||!this.app.vault.getAbstractFileByPath(path))throw Error('The capture or relation is unavailable.');
+    const file=this.app.vault.getAbstractFileByPath(row.path);
+    const verify=()=>!this.disposed&&file&&file.path===row.path&&this.app.vault.getAbstractFileByPath(row.path)===file&&core.inScope(row.path,this.settings);
+    const patch=text=>{
+      if(!verify())throw Error('The source moved or is outside scope.');
+      const found=core.findOriginal(text,row.path,row.id);
+      if(!found||found.text!==row.text)throw Error('The source changed. Reopen the card.');
+      if(found.relations.some(r=>this.app.metadataCache.getFirstLinkpathDest(r.target,row.path)?.path===path))return {text,found};
+      const edit=core.captureEdit({text,line:found.line,tag:found.tags[0],extraRelations:[path],newId:found.id});
+      return {...edit,found};
+    };
+    const editors=this.sourceEditors(file);
+    if(editors.length>1)throw Error('Close the duplicate editor first.');
+    let after;
+    if(editors.length===1){
+      const editor=editors[0],edit=patch(editor.getValue());after=edit.text;
+      if(edit.changed)editor.replaceRange(edit.replacement,{line:edit.line,ch:0},{line:edit.line,ch:editor.getLine(edit.line).length});
+      const live=this.app.workspace.getLeavesOfType('markdown').find(l=>l.view?.file===file&&l.view.editor===editor)?.view;
+      if(edit.changed&&typeof live?.save==='function')await live.save(false);
+    }else await this.app.vault.process(file,text=>{
+      if(this.sourceEditors(file).length)throw Error('The source opened during editing. Try again.');
+      const edit=patch(text);after=edit.text;return after;
+    });
+    const result=core.findOriginal(after,row.path,row.id);if(!result)throw Error('Could not resolve the edited capture.');
+    this.scheduleRefresh();return resolveCaptureRelations(this,result);
+  }
   async updateField(row,key,expected,value){
     if(!row.uniqueId || !Object.prototype.hasOwnProperty.call(row.fields,key)) throw Error('This result cannot safely be edited. Open the original.');
     const file=this.app.vault.getAbstractFileByPath(row.path);
@@ -791,6 +837,6 @@ class CaptureRelatePlugin extends Plugin {
       return true;
     } catch {new Notice('Could not open the source note.');return false;}
   }
-  onunload() {this.disposed = true; this.epoch++; clearTimeout(this.timer); this.rows = []; this.noteTags=[]; this.scopeCount=0; for(const mount of this.todayMounts)mount(); this.todayMounts.clear(); this.app.workspace.detachLeavesOfType(VIEW);}
+  onunload() {this.disposed = true; this.epoch++; clearTimeout(this.timer); this.rows = []; this.noteTags=[]; this.scopeCount=0; for(const mount of this.todayMounts)mount(); this.todayMounts.clear(); for(const mount of this.objectMounts)mount(); this.objectMounts.clear(); this.inlineOpen.clear(); this.app.workspace.detachLeavesOfType(VIEW);}
 }
 module.exports = CaptureRelatePlugin;

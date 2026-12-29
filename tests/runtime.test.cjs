@@ -28,7 +28,7 @@ function harness(saved) {
 test('bundle loads offline, registers commands/events, reads exact scope and resolves relations', async () => {
   const h = harness(); await h.start();
   assert.deepEqual(h.reads, [PATH]); assert.equal(h.plugin.rows.length, 1); assert.equal(h.plugin.rows[0].relations[0].resolved, 'Garden.md');
-  assert.equal(h.plugin.commands.length, 9); assert.deepEqual(Object.keys(h.callbacks).sort(), ['create','delete','modify','rename','resolved']);
+  assert.equal(h.plugin.commands.length, 10); assert.deepEqual(Object.keys(h.callbacks).sort(), ['create','delete','modify','rename','resolved']);
   h.plugin.onunload(); assert.equal(h.plugin.rows.length, 0);
 });
 test('stale asynchronous refresh cannot replace newer results or publish after unload', async () => {

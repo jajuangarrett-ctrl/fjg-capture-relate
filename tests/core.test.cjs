@@ -158,3 +158,16 @@ test('one capture can link a program and objective without copying text or dupli
   const result = core.captureEdit({text:'Before\n- Pilot the form\nAfter',line:1,tag:'decision',relation:'Objective.md',extraRelations:['02 Programs/Program.md','Objective.md'],fields:{review:'2026-12-13'},newId:'original'});
   assert.equal(result.text,'Before\n- Pilot the form #kind/decision [[Objective.md]] [[02 Programs/Program.md]] [review:: 2026-12-13] ^original\nAfter');
 });
+
+test('inline shorthand classifies the original paragraph and uses one stable anchor',()=>{
+ const core=require('../core.cjs');
+ const input='Meeting notes\nReview the tracking sheet #action\nAnother line';
+ const patch=core.inlineCaptureEdit({text:input,line:1,kind:'action',relations:['Objectives/Work Study.md'],fields:{review:'2027-01-08'},newId:'inline-original'});
+ assert.equal(patch.text,'Meeting notes\n- Review the tracking sheet #kind/action [[Objectives/Work Study.md]] [review:: 2027-01-08] ^inline-original\nAnother line');
+ assert.equal(core.inlineCaptureEdit({text:patch.text,line:1,kind:'action',newId:'other'}).id,'inline-original');
+});
+test('inline shorthand ignores headings, fences and unsupported tags, and picker filters exact paths',()=>{
+ const core=require('../core.cjs');
+ for(const [value,line] of [['# Heading #action',0],['```\nDo something #action\n```',1],['Not a capture #other',0]])assert.equal(core.inlineDraft(value,line),null);
+ assert.deepEqual(core.relationshipMatches([{path:'05 People/Alex.md'},{path:'03 Areas/Alex Project.md'},{path:'Unrelated.md'}],'@alex project').map(x=>x.path),['03 Areas/Alex Project.md']);
+});

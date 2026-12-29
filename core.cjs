@@ -242,3 +242,41 @@ function fieldPatch(text, anchor, field, expected, next) {
 }
 
 module.exports = {localDay, todayRows, validDate, journalDate, journalRows, journalHistory, isJournal, isPinned, connectionTargets, contextRows, fieldPatch, findOriginal, DEFAULT_FOLDER, normalizePath, inScope, visibleLines, tagsFrom, relationsFrom, fieldsFrom, parseNote, filterRows, captureEdit};
+
+// Explicit shorthand only; classification is a reviewed edit, not a second task.
+const INLINE_KINDS=['action','decision','question','reference','journal','topic','meeting'];
+function inlineDraft(text,line){
+  const raw=String(text).split(/\r?\n/)[line];
+  if(!raw||!raw.trim()||!/#(?:kind\/|action|decision|question|reference|journal|topic|meeting|t)(?:\b|$)/i.test(raw)||raw!==visibleLines(text)[line]||/<!--|-->|\x60|%%/.test(raw))return null;
+  const shorthand=raw.match(/(?:^|\s)#(action|decision|question|reference|journal|topic|meeting|t)\s*$/i);
+  if(shorthand){
+    const prefix=raw.slice(0,shorthand.index).trimEnd();
+    if(!prefix.trim()||/^\s*(?:#|>|\||!\[|[-*_]{3,}\s*$)/.test(prefix))return null;
+    return {kind:shorthand[1].toLowerCase()==='t'?'action':shorthand[1].toLowerCase(),raw,shorthand:true};
+  }
+  const row=parseNote(text,'').find(r=>r.line===line);
+  if(row&&row.tags.some(t=>INLINE_KINDS.includes(t)))return {kind:row.tags.find(t=>INLINE_KINDS.includes(t)),raw,shorthand:false,row};
+  return null;
+}
+function inlineCaptureEdit({text,line,kind,relations=[],fields={},newId}){
+  const draft=inlineDraft(text,line);
+  if(!draft || !INLINE_KINDS.includes(kind))throw Error('Type a supported capture kind at the end of a visible line.');
+  const lines=String(text).split(/\r?\n/);
+  if(draft.shorthand){
+    let prose=draft.raw.replace(/(?:^|\s)#(?:action|decision|question|reference|journal|topic|meeting|t)\s*$/i,'').trimEnd();
+    if(!/^(?:[ \t]*)(?:[-+*]|\d+[.)])\s+/.test(prose)){
+      if(/^\s{4,}|^\t/.test(prose))throw Error('Use a normal paragraph or bullet before classifying.');
+      prose='- '+prose.trim();
+    }
+    lines[line]=prose;
+  }
+  return captureEdit({text:lines.join(text.includes('\r\n')?'\r\n':'\n'),line,tag:kind,extraRelations:relations,fields,newId});
+}
+function relationshipMatches(files,query){
+  const terms=String(query||'').trim().replace(/^@/,'').toLowerCase().split(/\s+/).filter(Boolean);
+  if(!terms.length)return [];
+  return files.filter(f=>typeof f.path==='string'&&terms.every(t=>f.path.toLowerCase().includes(t)))
+    .sort((a,b)=>Number(!a.path.split('/').at(-1).toLowerCase().startsWith(terms[0]))-Number(!b.path.split('/').at(-1).toLowerCase().startsWith(terms[0]))||a.path.localeCompare(b.path))
+    .slice(0,12);
+}
+Object.assign(module.exports,{INLINE_KINDS,inlineDraft,inlineCaptureEdit,relationshipMatches});
